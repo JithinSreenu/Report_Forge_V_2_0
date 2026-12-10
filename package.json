@@ -1,0 +1,68 @@
+{
+  "name": "report-gen",
+  "private": true,
+  "version": "2.0.0",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "build:html": "tsc -b && vite build --config vite.singlefile.config.ts && node -e \"const fs=require('fs');fs.writeFileSync('ReportForge.html',fs.readFileSync('standalone/index.html'))\"",
+    "electron:start": "npm run build && electron .",
+    "build:exe": "npm run build && electron-builder --win portable --x64 && node -e \"const fs=require('fs');fs.writeFileSync('ReportForge.exe',fs.readFileSync('release/ReportForge.exe'))\"",
+    "test": "vitest run",
+    "lint": "oxlint",
+    "preview": "vite preview"
+  },
+  "build": {
+    "appId": "com.reportforge.studio",
+    "productName": "ReportForge Studio",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/icon.png",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "portable": {
+      "artifactName": "ReportForge.exe"
+    }
+  },
+  "dependencies": {
+    "@tesseract.js-data/eng": "^1.0.0",
+    "lucide-react": "^1.89.0",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tesseract.js": "^7.0.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "oxlint": "^1.94.0",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
+  }
+}

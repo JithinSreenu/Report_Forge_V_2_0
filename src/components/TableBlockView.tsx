@@ -1,0 +1,1601 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Move, RotateCcw } from 'lucide-react';
+import type { CheckState, ReportDefaults, TableBlock, TableCell } from '../types/document';
+import { extractReferencedCellKeys, filterFormulaCatalog } from '../utils/formulaCatalog';
+import { evaluateCellValidation, evaluateTable, formatCellRef } from '../utils/formulaEngine';
+import { parseClipboardTableData } from '../utils/spatialTableParser';
+import {
+  createCell,
+  deleteTableColumn,
+  deleteTableRow,
+  fillDownTableColumn,
+  findNextVisibleCell,
+  insertTableColumn,
+  insertTableRow,
+  insertTableRowAtExactFirst,
+  mergeTableCells,
+  moveTableColumn,
+  moveTableRow,
+  normalizeCellRange,
+  shiftTableCell,
+  splitTableCell,
+  swapTableCells,
+  type CellRangeSelection,
+} from '../utils/tableOps';
+import { TriCheckbox } from './TriCheckbox';
+
+export interface ActiveCellSelection {
+  blockId: string;
+  row: number;
+  col: number;
+}
+
+export type { CellRangeSelection };
+
+interface TableBlockViewProps {
+  block: TableBlock;
+  defaults: ReportDefaults;
+  activeCell: ActiveCellSelection | null;
+  selectedRange?: CellRangeSelection | null;
+  onSelectCell: (sel: ActiveCellSelection) => void;
+  onSelectRange?: (range: CellRangeSelection | null) => void;
+  onUpdateBlock: (next: TableBlock) => void;
+  rowStart?: number;
+  rowEnd?: number;
+  repeatHeader?: boolean;
+  isMeasurement?: boolean;
+  isFormulaBarSelecting?: boolean;
+  activeFormulaPreview?: string;
+  onInsertFormulaRef?: (refStr: string) => boolean;
+  swapPendingCell?: ActiveCellSelection | null;
+  onSetSwapPendingCell?: (sel: ActiveCellSelection | null) => void;
+  onSaveTableTemplate?: (table: TableBlock) => void;
+  allTables?: TableBlock[];
+  highlightFixedVar?: boolean;
+  isBlockSelected?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  onTransferToPageAtPoint?: (blockId: string, clientX: number, clientY: number) => boolean;
+}
+
+export const TableBlockView: React.FC<TableBlockViewProps> = ({
+  block,
+  defaults,
+  activeCell,
+  selectedRange = null,
+  onSelectCell,
+  onSelectRange,
+  onUpdateBlock,
+  rowStart,
+  rowEnd,
+  repeatHeader,
+  isMeasurement = false,
+  isFormulaBarSelecting = false,
+  activeFormulaPreview = '',
+  onInsertFormulaRef,
+  swapPendingCell = null,
+  onSetSwapPendingCell,
+  onSaveTableTemplate,
+  allTables = [],
+  highlightFixedVar = false,
+  isBlockSelected = false,
+  onUndo,
+  onRedo,
+  onTransferToPageAtPoint,
+}) => {
+  const evaluated = useMemo(() => evaluateTable(block.rows, allTables), [allTables, block.rows]);
+  const [editingCoord, setEditingCoord] = useState<{ row: number; col: number } | null>(null);
+  const [draftValue, setDraftValue] = useState<string>('');
+  const [dragRefRange, setDragRefRange] = useState<{
+    startR: number;
+    startC: number;
+    endR: number;
+    endC: number;
+  } | null>(null);
+  const [isDraggingSelect, setIsDraggingSelect] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    row: number;
+    col: number;
+  } | null>(null);
+
+  const tableRef = useRef<HTMLTableElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const inlineInputRef = useRef<HTMLTextAreaElement>(null);
+  const cellDomRefs = useRef<Record<string, HTMLTableCellElement | null>>({});
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleOutsideMouseDown = (e: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener('mousedown', handleOutsideMouseDown, true);
+    window.addEventListener('keydown', handleEscape, true);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideMouseDown, true);
+      window.removeEventListener('keydown', handleEscape, true);
+    };
+  }, [contextMenu]);
+
+  const isSelectedBlock = activeCell?.blockId === block.id;
+  const isSliced = rowStart !== undefined && rowEnd !== undefined;
+
+  const isInlineFormulaSelecting =
+    Boolean(editingCoord) && draftValue.trim().startsWith('=');
+  const isSelectingCellsForFormula =
+    isInlineFormulaSelecting || (isSelectedBlock && isFormulaBarSelecting);
+
+  const referencedKeys = useMemo(() => {
+    if (editingCoord && draftValue.trim().startsWith('=')) {
+      return extractReferencedCellKeys(draftValue);
+    }
+    if (isSelectedBlock && activeFormulaPreview.trim().startsWith('=')) {
+      return extractReferencedCellKeys(activeFormulaPreview);
+    }
+    return new Set<string>();
+  }, [activeFormulaPreview, draftValue, editingCoord, isSelectedBlock]);
+
+  const formulaSuggestions = useMemo(() => {
+    if (!editingCoord) return [];
+    return filterFormulaCatalog(draftValue);
+  }, [draftValue, editingCoord]);
+
+  const visibleRowIndices: number[] = useMemo(() => {
+    if (!isSliced) {
+      return block.rows.map((_, idx) => idx);
+    }
+    const indices: number[] = [];
+    if (repeatHeader && block.hasHeaderRow && block.rows.length > 0 && rowStart! > 0) {
+      indices.push(0);
+    }
+    for (let r = rowStart!; r < rowEnd!; r++) {
+      if (r >= 0 && r < block.rows.length) indices.push(r);
+    }
+    return indices;
+  }, [block.hasHeaderRow, block.rows, isSliced, repeatHeader, rowEnd, rowStart]);
+
+  const showCaption = !isSliced || rowStart === 0 || (block.hasHeaderRow && rowStart === 1);
+
+  const normalizedSelection = useMemo(() => {
+    if (!selectedRange || selectedRange.blockId !== block.id) return null;
+    return normalizeCellRange(selectedRange);
+  }, [block.id, selectedRange]);
+
+  const focusCellDom = (r: number, c: number) => {
+    requestAnimationFrame(() => {
+      cellDomRefs.current[`${r}:${c}`]?.focus();
+    });
+  };
+
+  const selectAndFocusCell = (r: number, c: number) => {
+    onSelectCell({ blockId: block.id, row: r, col: c });
+    onSelectRange?.(null);
+    focusCellDom(r, c);
+  };
+
+  const updateCell = (r: number, c: number, patch: Partial<TableCell>) => {
+    const nextRows = block.rows.map((row, rIdx) =>
+      rIdx === r ? row.map((cell, cIdx) => (cIdx === c ? { ...cell, ...patch } : cell)) : row
+    );
+    onUpdateBlock({ ...block, rows: nextRows });
+  };
+
+  const patchTargetCells = (r: number, c: number, patch: Partial<TableCell>) => {
+    const norm = normalizedSelection ?? { rMin: r, rMax: r, cMin: c, cMax: c };
+    const nextRows = block.rows.map((row, ri) =>
+      ri >= norm.rMin && ri <= norm.rMax
+        ? row.map((cell, ci) =>
+            ci >= norm.cMin && ci <= norm.cMax && !cell.mergedInto ? { ...cell, ...patch } : cell
+          )
+        : row
+    );
+    onUpdateBlock({ ...block, rows: nextRows });
+  };
+
+  const clearSelectedCells = (fallbackR: number, fallbackC: number) => {
+    const rMin = normalizedSelection ? normalizedSelection.rMin : fallbackR;
+    const rMax = normalizedSelection ? normalizedSelection.rMax : fallbackR;
+    const cMin = normalizedSelection ? normalizedSelection.cMin : fallbackC;
+    const cMax = normalizedSelection ? normalizedSelection.cMax : fallbackC;
+    const nextRows = block.rows.map((row, ri) =>
+      ri >= rMin && ri <= rMax
+        ? row.map((cell, ci) =>
+            ci >= cMin && ci <= cMax && !cell.mergedInto
+              ? cell.kind === 'checkbox'
+                ? { ...cell, checkState: 'unchecked' as const }
+                : { ...cell, raw: '' }
+              : cell
+          )
+        : row
+    );
+    onUpdateBlock({ ...block, rows: nextRows });
+  };
+
+  const startEditing = (r: number, c: number, initialOverride?: string) => {
+    const cell = block.rows[r]?.[c];
+    if (!cell || cell.kind === 'checkbox' || cell.mergedInto) return;
+    setEditingCoord({ row: r, col: c });
+    setDraftValue(initialOverride !== undefined ? initialOverride : cell.raw);
+    requestAnimationFrame(() => {
+      const inp = inlineInputRef.current;
+      if (inp) {
+        inp.focus();
+        const len = inp.value.length;
+        inp.setSelectionRange(len, len);
+      }
+    });
+  };
+
+  const commitEdit = (r: number, c: number, moveNext?: 'down' | 'up' | 'right' | 'left') => {
+    updateCell(r, c, { raw: draftValue });
+    setEditingCoord(null);
+    if (moveNext) {
+      const target = findNextVisibleCell(block, r, c, moveNext);
+      if (target) {
+        selectAndFocusCell(target.row, target.col);
+      } else if (moveNext === 'right' && r === block.rows.length - 1) {
+        const nextTbl = insertTableRow({ ...block, rows: block.rows.map((row, ri) => ri === r ? row.map((cl, ci) => ci === c ? { ...cl, raw: draftValue } : cl) : row) }, 'last', r);
+        onUpdateBlock(nextTbl);
+        onSelectCell({ blockId: block.id, row: r + 1, col: 0 });
+        requestAnimationFrame(() => cellDomRefs.current[`${r + 1}:0`]?.focus());
+      } else {
+        focusCellDom(r, c);
+      }
+    }
+  };
+
+  const applyFormulaSuggestion = (template: string) => {
+    const afterEq = draftValue.trim().slice(1);
+    const replaced = afterEq.replace(/([A-Za-z]*)$/, template.slice(1));
+    const nextVal = `=${replaced}`;
+    setDraftValue(nextVal);
+    inlineInputRef.current?.focus();
+  };
+
+  const insertRefIntoInlineDraft = (refText: string) => {
+    const input = inlineInputRef.current;
+    if (input && input.selectionStart !== null && input.selectionEnd !== null) {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      const next = draftValue.slice(0, start) + refText + draftValue.slice(end);
+      setDraftValue(next);
+      requestAnimationFrame(() => {
+        input.focus();
+        const pos = start + refText.length;
+        input.setSelectionRange(pos, pos);
+      });
+    } else {
+      setDraftValue((prev) => prev + refText);
+    }
+  };
+
+  const handleColResizeStart = (e: React.MouseEvent, colIdx: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const tbl = tableRef.current;
+    if (!tbl) return;
+    const totalWidth = tbl.getBoundingClientRect().width || 600;
+    const startX = e.clientX;
+    const colCount = block.rows[0]?.length ?? 1;
+    const startWidths =
+      block.colWidths.length === colCount
+        ? [...block.colWidths]
+        : Array.from({ length: colCount }, () => Number((100 / colCount).toFixed(2)));
+    const nextIdx = colIdx + 1;
+    if (nextIdx >= startWidths.length) return;
+
+    const onMove = (ev: MouseEvent) => {
+      const dxPct = ((ev.clientX - startX) / totalWidth) * 100;
+      const minPct = 6;
+      const maxDelta = startWidths[nextIdx] - minPct;
+      const minDelta = -(startWidths[colIdx] - minPct);
+      const clamped = Math.max(minDelta, Math.min(maxDelta, dxPct));
+      const updated = [...startWidths];
+      updated[colIdx] = Number((startWidths[colIdx] + clamped).toFixed(2));
+      updated[nextIdx] = Number((startWidths[nextIdx] - clamped).toFixed(2));
+      onUpdateBlock({ ...block, colWidths: updated });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  /**
+   * Double-click column border: Excel-like Auto-Fit Column Width based on content width
+   */
+  const autoFitColumnWidth = (colIdx: number) => {
+    const tbl = tableRef.current;
+    const totalWidth = tbl?.getBoundingClientRect().width || 600;
+    const colCount = block.rows[0]?.length ?? 1;
+    if (colCount <= 1) return;
+
+    // Measure text pixel widths for all rows using an offscreen canvas context
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+
+    const desiredPxPerCol = Array.from({ length: colCount }, (_, c) => {
+      let maxPx = 42;
+      for (let r = 0; r < block.rows.length; r++) {
+        const cell = block.rows[r]?.[c];
+        if (!cell || cell.mergedInto || (cell.colSpan ?? 1) > 1) continue;
+        const txt = cell.kind === 'checkbox' ? '✓' : (evaluated[r]?.[c]?.display ?? cell.raw);
+        const fontSz = cell.fontSize ?? (block.hasHeaderRow && r === 0 ? defaults.tableHeaderFontSize : defaults.tableBodyFontSize);
+        if (ctx) {
+          ctx.font = `${cell.bold || (block.hasHeaderRow && r === 0) ? '700' : '400'} ${fontSz}pt ${cell.fontFamily || defaults.fontFamily}`;
+          const lines = String(txt || '').split('\n');
+          for (const line of lines) {
+            maxPx = Math.max(maxPx, ctx.measureText(line).width + 24);
+          }
+        } else {
+          maxPx = Math.max(maxPx, String(txt || '').length * 8 + 24);
+        }
+      }
+      return Math.min(totalWidth * 0.55, Math.max(44, maxPx));
+    });
+
+    const startWidths =
+      block.colWidths.length === colCount
+        ? [...block.colWidths]
+        : Array.from({ length: colCount }, () => Number((100 / colCount).toFixed(2)));
+
+    // Adjust target column + borrow/return difference from neighbor column (like Excel border double-click)
+    const desiredPct = Math.max(7, Math.min(60, (desiredPxPerCol[colIdx] / totalWidth) * 100));
+    const nextIdx = colIdx + 1 < colCount ? colIdx + 1 : colIdx - 1;
+    if (nextIdx < 0) return;
+
+    const combined = startWidths[colIdx] + startWidths[nextIdx];
+    const clampedTarget = Math.max(7, Math.min(combined - 7, desiredPct));
+    const updated = [...startWidths];
+    updated[colIdx] = Number(clampedTarget.toFixed(2));
+    updated[nextIdx] = Number((combined - clampedTarget).toFixed(2));
+    onUpdateBlock({ ...block, colWidths: updated });
+  };
+
+  const handleRowResizeStart = (e: React.MouseEvent, rowIdx: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const tr = (e.currentTarget as HTMLElement).closest('tr');
+    const startH = tr ? tr.getBoundingClientRect().height : 32;
+    const startY = e.clientY;
+    const baseHeights = Array.from({ length: block.rows.length }, (_, i) => block.rowHeights?.[i] ?? null);
+
+    const onMove = (ev: MouseEvent) => {
+      const nextH = Math.max(22, Math.round(startH + (ev.clientY - startY)));
+      const updated = [...baseHeights];
+      updated[rowIdx] = nextH;
+      onUpdateBlock({ ...block, rowHeights: updated });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  /**
+   * Double-click row border: Excel-like Auto-Fit Row Height to natural wrapped content
+   */
+  const autoFitRowHeight = (rowIdx: number) => {
+    const baseHeights = Array.from({ length: block.rows.length }, (_, i) => block.rowHeights?.[i] ?? null);
+    baseHeights[rowIdx] = null;
+    onUpdateBlock({ ...block, rowHeights: baseHeights });
+  };
+
+  const copySelectionToClipboard = (fallbackR: number, fallbackC: number) => {
+    const rMin = normalizedSelection ? normalizedSelection.rMin : fallbackR;
+    const rMax = normalizedSelection ? normalizedSelection.rMax : fallbackR;
+    const cMin = normalizedSelection ? normalizedSelection.cMin : fallbackC;
+    const cMax = normalizedSelection ? normalizedSelection.cMax : fallbackC;
+
+    const tsv = block.rows
+      .slice(rMin, rMax + 1)
+      .map((rowSlice, rOff) =>
+        rowSlice
+          .slice(cMin, cMax + 1)
+          .map((_, cOff) => evaluated[rMin + rOff]?.[cMin + cOff]?.display ?? '')
+          .join('\t')
+      )
+      .join('\n');
+
+    const htmlRows = block.rows
+      .slice(rMin, rMax + 1)
+      .map((rowSlice, rOff) => {
+        const tds = rowSlice
+          .slice(cMin, cMax + 1)
+          .map((_, cOff) => {
+            const val = evaluated[rMin + rOff]?.[cMin + cOff]?.display ?? '';
+            return `<td>${val.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</td>`;
+          })
+          .join('');
+        return `<tr>${tds}</tr>`;
+      })
+      .join('');
+    const htmlTable = `<table><tbody>${htmlRows}</tbody></table>`;
+
+    if (navigator.clipboard && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+      const item = new ClipboardItem({
+        'text/plain': new Blob([tsv], { type: 'text/plain' }),
+        'text/html': new Blob([htmlTable], { type: 'text/html' }),
+      });
+      navigator.clipboard.write([item]).catch(() => {
+        navigator.clipboard.writeText(tsv).catch(() => {});
+      });
+    } else {
+      navigator.clipboard?.writeText(tsv).catch(() => {});
+    }
+  };
+
+  const startTableResize = (
+    e: React.MouseEvent,
+    dir: 'se' | 'e' | 's' | 'sw' | 'ne' | 'nw'
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const el = frameRef.current;
+    const rect = el?.getBoundingClientRect();
+    const pageContent = el?.closest('.report-page-content') as HTMLElement | null;
+    const maxW = pageContent?.getBoundingClientRect().width || 680;
+    const baseW = block.widthPx || rect?.width || maxW;
+    const baseH = block.heightPx ?? (rect?.height || 140);
+    const baseCellFonts = block.rows.map((r, rIdx) =>
+      r.map((c) => c.fontSize ?? (block.hasHeaderRow && rIdx === 0 ? defaults.tableHeaderFontSize : defaults.tableBodyFontSize))
+    );
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      let nextW = baseW;
+      let nextH: number | null = block.heightPx ?? null;
+
+      if (dir.includes('e')) nextW = Math.max(200, Math.min(maxW, Math.round(baseW + dx)));
+      if (dir.includes('w')) nextW = Math.max(200, Math.min(maxW, Math.round(baseW - dx)));
+      if (dir.includes('s')) nextH = Math.max(60, Math.min(900, Math.round(baseH + dy)));
+      if (dir.includes('n')) nextH = Math.max(60, Math.min(900, Math.round(baseH - dy)));
+
+      let nextRows = block.rows;
+      if (block.scaleFontOnResize && baseW > 0) {
+        const ratio = nextW / baseW;
+        nextRows = block.rows.map((r, rIdx) =>
+          r.map((c, cIdx) => ({
+            ...c,
+            fontSize: Math.max(
+              7,
+              Math.min(28, Number((baseCellFonts[rIdx][cIdx] * ratio).toFixed(1)))
+            ),
+          }))
+        );
+      }
+      onUpdateBlock({ ...block, widthPx: nextW, heightPx: nextH, rows: nextRows });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startTableDragMove = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = block.offsetX ?? 0;
+    const origY = block.offsetY ?? 0;
+    const pageContent = frameRef.current?.closest('.report-page-content') as HTMLElement | null;
+    const contentRect = pageContent?.getBoundingClientRect();
+    const tableRect = frameRef.current?.getBoundingClientRect();
+
+    const onMove = (ev: MouseEvent) => {
+      let nextX = Math.round(origX + (ev.clientX - startX));
+      let nextY = Math.round(origY + (ev.clientY - startY));
+      if (contentRect && tableRect) {
+        const maxDx = Math.max(0, contentRect.width - tableRect.width);
+        nextX = Math.max(-24, Math.min(Math.round(maxDx + 24), nextX));
+      }
+      onUpdateBlock({
+        ...block,
+        freePosition: true,
+        offsetX: nextX,
+        offsetY: nextY,
+      });
+    };
+
+    const onUp = (ev: MouseEvent) => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (onTransferToPageAtPoint) {
+        onTransferToPageAtPoint(block.id, ev.clientX, ev.clientY);
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const colCount = block.rows[0]?.length ?? 0;
+  const activeContextCell = contextMenu ? block.rows[contextMenu.row]?.[contextMenu.col] : null;
+  const selectionHasSpan =
+    normalizedSelection !== null &&
+    (normalizedSelection.rMax > normalizedSelection.rMin || normalizedSelection.cMax > normalizedSelection.cMin);
+
+  return (
+    <div
+      className="report-table-wrap"
+      data-table-block-id={block.id}
+      onClick={() => setContextMenu(null)}
+    >
+      {showCaption && (!isMeasurement || block.caption || true) && (
+        <div className="report-table-caption" data-table-caption style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {isMeasurement ? (
+            block.caption ? <span>{block.caption}</span> : <span style={{ display: 'inline-block', height: 18 }} />
+          ) : (
+            <>
+              <input
+                type="text"
+                value={block.caption}
+                placeholder="Optional table caption (click to add)..."
+                onChange={(e) => onUpdateBlock({ ...block, caption: e.target.value })}
+                className="cover-editable-input"
+                style={{
+                  fontWeight: 600,
+                  fontSize: '9.5pt',
+                  color: '#334155',
+                  padding: '1px 4px',
+                  flex: 1,
+                  minWidth: 160,
+                }}
+              />
+              {isBlockSelected && (
+                <>
+                  <label
+                    className="no-print"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, cursor: 'pointer', color: '#334155' }}
+                    title="When enabled, dragging table corners also scales table text size"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(block.scaleFontOnResize)}
+                      onChange={(e) => onUpdateBlock({ ...block, scaleFontOnResize: e.target.checked })}
+                    />
+                    Auto-Resize Text
+                  </label>
+                  {(block.widthPx || block.heightPx || block.offsetX || block.offsetY) ? (
+                    <button
+                      type="button"
+                      className="tool-btn no-print"
+                      title="Reset Table Size & Free Position"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateBlock({
+                          ...block,
+                          widthPx: null,
+                          heightPx: null,
+                          freePosition: false,
+                          offsetX: 0,
+                          offsetY: 0,
+                        });
+                      }}
+                      style={{ fontSize: 10.5, height: 22, border: '1px solid #cbd5e1', padding: '0 6px' }}
+                    >
+                      <RotateCcw size={10} /> Reset
+                    </button>
+                  ) : null}
+                </>
+              )}
+              {onSaveTableTemplate && (
+                <button
+                  type="button"
+                  className="tool-btn no-print"
+                  title="Save this table to Classified Template Library"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSaveTableTemplate(block);
+                  }}
+                  style={{ fontSize: 10.5, height: 22, border: '1px solid #cbd5e1', padding: '0 6px' }}
+                >
+                  Save Table Template
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      <div
+        ref={frameRef}
+        className={`table-resize-frame ${(isBlockSelected || isSelectedBlock) && !isMeasurement ? 'selected-frame' : ''}`}
+        style={{
+          position: 'relative',
+          width: block.widthPx ? `${block.widthPx}px` : '100%',
+          maxWidth: '100%',
+          minHeight: block.heightPx ? `${block.heightPx}px` : undefined,
+          transform:
+            block.freePosition && (block.offsetX || block.offsetY)
+              ? `translate(${block.offsetX ?? 0}px, ${block.offsetY ?? 0}px)`
+              : undefined,
+          zIndex: block.freePosition ? 8 : undefined,
+        }}
+      >
+        {!isMeasurement && (isBlockSelected || isSelectedBlock) && (
+          <div
+            className="free-drag-pill no-print"
+            title="Drag freely within margins or onto another page"
+            onMouseDown={startTableDragMove}
+          >
+            <Move size={10} /> Move Table
+          </div>
+        )}
+
+        <table
+          ref={tableRef}
+          className={`report-table ${block.showGridLines ? 'grid-lines' : ''}`}
+          style={{ width: '100%' }}
+        >
+        <colgroup>
+          {Array.from({ length: colCount }, (_, c) => (
+            <col key={c} style={{ width: `${block.colWidths[c] ?? 100 / Math.max(1, colCount)}%` }} />
+          ))}
+        </colgroup>
+        <tbody>
+          {visibleRowIndices.map((rIdx) => {
+            const row = block.rows[rIdx];
+            const isHeader = block.hasHeaderRow && rIdx === 0;
+            const isEvenStriped = !isHeader && block.striped && rIdx % 2 === 0;
+            const customRowHeight = block.rowHeights?.[rIdx] ?? null;
+
+            return (
+              <tr
+                key={rIdx}
+                data-table-row-index={rIdx}
+                style={customRowHeight ? { height: `${customRowHeight}px` } : undefined}
+              >
+                {row.map((cell, cIdx) => {
+                  // Skip cells absorbed by a rowSpan / colSpan merge anchor
+                  if (cell.mergedInto) return null;
+
+                  const ev = evaluated[rIdx]?.[cIdx];
+                  const isCellSelected =
+                    !isMeasurement && isSelectedBlock && activeCell?.row === rIdx && activeCell?.col === cIdx;
+                  const isEditing =
+                    !isMeasurement && editingCoord?.row === rIdx && editingCoord?.col === cIdx;
+
+                  const isInDragRange =
+                    dragRefRange !== null &&
+                    rIdx >= Math.min(dragRefRange.startR, dragRefRange.endR) &&
+                    rIdx <= Math.max(dragRefRange.startR, dragRefRange.endR) &&
+                    cIdx >= Math.min(dragRefRange.startC, dragRefRange.endC) &&
+                    cIdx <= Math.max(dragRefRange.startC, dragRefRange.endC);
+
+                  const isInSelectedRange =
+                    !isMeasurement &&
+                    normalizedSelection !== null &&
+                    rIdx >= normalizedSelection.rMin &&
+                    rIdx <= normalizedSelection.rMax &&
+                    cIdx >= normalizedSelection.cMin &&
+                    cIdx <= normalizedSelection.cMax;
+
+                  const isFormulaReferenced = !isEditing && referencedKeys.has(`${rIdx}:${cIdx}`);
+                  const isSwapSource =
+                    !isMeasurement &&
+                    swapPendingCell?.blockId === block.id &&
+                    swapPendingCell.row === rIdx &&
+                    swapPendingCell.col === cIdx;
+
+                  const Tag = isHeader ? 'th' : 'td';
+                  const defaultBg = isHeader
+                    ? defaults.tableHeaderBg
+                    : isEvenStriped
+                    ? '#f8fafc'
+                    : '#ffffff';
+                  const validationState = isHeader ? null : evaluateCellValidation(ev, cell.validation);
+                  const modeBg =
+                    highlightFixedVar && !isHeader
+                      ? cell.lockedFixed
+                        ? '#fef3c7'
+                        : ev?.isFormula
+                        ? '#ccfbf1'
+                        : '#eff6ff'
+                      : null;
+                  const validationBg =
+                    validationState === 'pass'
+                      ? '#dcfce7'
+                      : validationState === 'fail'
+                      ? '#fee2e2'
+                      : null;
+                  const cellBg = validationBg || cell.bgColor || modeBg || defaultBg;
+                  const cellColor =
+                    validationState === 'pass'
+                      ? '#15803d'
+                      : validationState === 'fail'
+                      ? '#b91c1c'
+                      : cell.color || (isHeader ? defaults.tableHeaderColor : defaults.textColor);
+                  const cellFontSize =
+                    cell.fontSize ??
+                    (isHeader ? defaults.tableHeaderFontSize : defaults.tableBodyFontSize);
+                  const wrapEnabled = cell.wrapText !== false;
+                  const spanCols = Math.max(1, cell.colSpan ?? 1);
+                  const spanRows = Math.max(1, cell.rowSpan ?? 1);
+                  const borderColIndex = cIdx + spanCols - 1;
+
+                  return (
+                    <Tag
+                      key={cell.id}
+                      ref={(el) => {
+                        if (!isMeasurement) cellDomRefs.current[`${rIdx}:${cIdx}`] = el;
+                      }}
+                      colSpan={spanCols > 1 ? spanCols : undefined}
+                      rowSpan={spanRows > 1 ? spanRows : undefined}
+                      className={[
+                        isCellSelected ? 'selected-cell' : '',
+                        isInSelectedRange ? 'range-selected-cell' : '',
+                        isInDragRange ? 'formula-drag-cell' : '',
+                        isFormulaReferenced ? 'formula-ref-cell' : '',
+                        isSwapSource ? 'swap-source-cell' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                      tabIndex={isMeasurement ? undefined : 0}
+                      style={{
+                        backgroundColor: cellBg,
+                        color: ev?.error ? '#dc2626' : cellColor,
+                        fontFamily: cell.fontFamily || defaults.fontFamily,
+                        fontSize: `${cellFontSize}pt`,
+                        fontWeight: isHeader || cell.bold ? 700 : 400,
+                        fontStyle: cell.italic ? 'italic' : 'normal',
+                        textDecoration: cell.underline ? 'underline' : 'none',
+                        textAlign: cell.align || 'left',
+                        whiteSpace: wrapEnabled ? 'pre-wrap' : 'nowrap',
+                        overflow: wrapEnabled ? 'visible' : 'hidden',
+                        textOverflow: wrapEnabled ? 'clip' : 'ellipsis',
+                        userSelect: isDraggingSelect ? 'none' : undefined,
+                        height: customRowHeight ? `${customRowHeight}px` : undefined,
+                      }}
+                      onMouseDown={(e) => {
+                        if (isMeasurement || e.button !== 0) return;
+                        const isSelfEditing = editingCoord?.row === rIdx && editingCoord?.col === cIdx;
+                        if (isSelectingCellsForFormula && !isSelfEditing) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDragRefRange({ startR: rIdx, startC: cIdx, endR: rIdx, endC: cIdx });
+
+                          const handleDocMouseUp = (upEvent: MouseEvent) => {
+                            window.removeEventListener('mouseup', handleDocMouseUp);
+                            setDragRefRange((curr) => {
+                              if (!curr) return null;
+                              const rMin = Math.min(curr.startR, curr.endR);
+                              const rMax = Math.max(curr.startR, curr.endR);
+                              const cMin = Math.min(curr.startC, curr.endC);
+                              const cMax = Math.max(curr.startC, curr.endC);
+                              const refStr =
+                                rMin === rMax && cMin === cMax
+                                  ? formatCellRef(cMin, rMin)
+                                  : `${formatCellRef(cMin, rMin)}:${formatCellRef(cMax, rMax)}`;
+                              if (isInlineFormulaSelecting) {
+                                insertRefIntoInlineDraft(refStr);
+                              } else if (onInsertFormulaRef) {
+                                onInsertFormulaRef(refStr);
+                              }
+                              upEvent.stopPropagation();
+                              return null;
+                            });
+                          };
+                          window.addEventListener('mouseup', handleDocMouseUp);
+                          return;
+                        }
+
+                        if (!isSelfEditing && !swapPendingCell) {
+                          if (e.shiftKey && isSelectedBlock && activeCell) {
+                            onSelectRange?.({
+                              blockId: block.id,
+                              startRow: activeCell.row,
+                              startCol: activeCell.col,
+                              endRow: rIdx,
+                              endCol: cIdx,
+                            });
+                            return;
+                          }
+                          setIsDraggingSelect(true);
+                          onSelectCell({ blockId: block.id, row: rIdx, col: cIdx });
+                          onSelectRange?.({
+                            blockId: block.id,
+                            startRow: rIdx,
+                            startCol: cIdx,
+                            endRow: rIdx,
+                            endCol: cIdx,
+                          });
+                          const onDragDone = () => {
+                            setIsDraggingSelect(false);
+                            window.removeEventListener('mouseup', onDragDone);
+                          };
+                          window.addEventListener('mouseup', onDragDone);
+                        }
+                      }}
+                      onMouseEnter={() => {
+                        if (dragRefRange) {
+                          setDragRefRange((prev) =>
+                            prev ? { ...prev, endR: rIdx, endC: cIdx } : null
+                          );
+                        } else if (isDraggingSelect && isSelectedBlock && activeCell) {
+                          onSelectRange?.({
+                            blockId: block.id,
+                            startRow: activeCell.row,
+                            startCol: activeCell.col,
+                            endRow: rIdx,
+                            endCol: cIdx,
+                          });
+                        }
+                      }}
+                      onClick={(e) => {
+                        if (isMeasurement) return;
+                        e.stopPropagation();
+                        setContextMenu(null);
+                        const isSelfEditing = editingCoord?.row === rIdx && editingCoord?.col === cIdx;
+                        if (isSelectingCellsForFormula && !isSelfEditing) {
+                          return;
+                        }
+                        if (swapPendingCell && swapPendingCell.blockId === block.id) {
+                          const swapped = swapTableCells(
+                            block,
+                            swapPendingCell.row,
+                            swapPendingCell.col,
+                            rIdx,
+                            cIdx
+                          );
+                          onUpdateBlock(swapped);
+                          onSetSwapPendingCell?.(null);
+                          selectAndFocusCell(rIdx, cIdx);
+                          return;
+                        }
+                        onSelectCell({ blockId: block.id, row: rIdx, col: cIdx });
+                      }}
+                      onPaste={(e) => {
+                        if (isMeasurement || isEditing) return;
+                        const html = e.clipboardData?.getData('text/html') || '';
+                        const text = e.clipboardData?.getData('text/plain') || '';
+                        const matrix = parseClipboardTableData(html, text);
+                        if (!matrix || matrix.length === 0) return;
+
+                        if (matrix.length === 1 && matrix[0].length === 1 && cell.kind === 'text') {
+                          e.preventDefault();
+                          updateCell(rIdx, cIdx, { raw: matrix[0][0].trim() });
+                          return;
+                        }
+                        e.preventDefault();
+                        const neededRows = rIdx + matrix.length;
+                        const neededCols = cIdx + Math.max(...matrix.map((r) => r.length));
+                        let nextRows = block.rows.map((r) => [...r]);
+                        const colCountCurr = nextRows[0]?.length ?? 1;
+                        if (neededCols > colCountCurr) {
+                          nextRows = nextRows.map((r) => [
+                            ...r,
+                            ...Array.from({ length: neededCols - colCountCurr }, () => createCell()),
+                          ]);
+                        }
+                        while (nextRows.length < neededRows) {
+                          nextRows.push(
+                            Array.from({ length: Math.max(colCountCurr, neededCols) }, () => createCell())
+                          );
+                        }
+                        matrix.forEach((pRow, rOff) => {
+                          pRow.forEach((val, cOff) => {
+                            const rr = rIdx + rOff;
+                            const cc = cIdx + cOff;
+                            const trimmed = val.trim();
+                            if (trimmed === '✓' || trimmed === '✔' || trimmed === '☑') {
+                              nextRows[rr][cc] = {
+                                ...nextRows[rr][cc],
+                                kind: 'checkbox',
+                                checkState: 'checked',
+                                align: 'center',
+                              };
+                            } else if (trimmed === '✗' || trimmed === '✘' || trimmed === '✖') {
+                              nextRows[rr][cc] = {
+                                ...nextRows[rr][cc],
+                                kind: 'checkbox',
+                                checkState: 'crossed',
+                                align: 'center',
+                              };
+                            } else if (trimmed === '☐') {
+                              nextRows[rr][cc] = {
+                                ...nextRows[rr][cc],
+                                kind: 'checkbox',
+                                checkState: 'unchecked',
+                                align: 'center',
+                              };
+                            } else {
+                              nextRows[rr][cc] = { ...nextRows[rr][cc], kind: 'text', raw: trimmed };
+                            }
+                          });
+                        });
+                        const finalCols = nextRows[0]?.length ?? 1;
+                        const nextWidths =
+                          finalCols === block.colWidths.length
+                            ? block.colWidths
+                            : Array.from({ length: finalCols }, () => Number((100 / finalCols).toFixed(2)));
+                        onUpdateBlock({ ...block, colWidths: nextWidths, rows: nextRows });
+                      }}
+                      onDoubleClick={(e) => {
+                        if (isMeasurement) return;
+                        e.stopPropagation();
+                        onSelectCell({ blockId: block.id, row: rIdx, col: cIdx });
+                        if (cell.kind === 'text') {
+                          startEditing(rIdx, cIdx);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        if (isMeasurement) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSelectCell({ blockId: block.id, row: rIdx, col: cIdx });
+                        setContextMenu({ x: e.clientX, y: e.clientY, row: rIdx, col: cIdx });
+                      }}
+                      onKeyDown={(e) => {
+                        if (isMeasurement || isEditing) return;
+                        if (cell.kind === 'checkbox') {
+                          if (e.key === ' ') {
+                            e.preventDefault();
+                            const next: CheckState =
+                              cell.checkState === 'unchecked'
+                                ? 'checked'
+                                : cell.checkState === 'checked'
+                                ? 'crossed'
+                                : 'unchecked';
+                            updateCell(rIdx, cIdx, { checkState: next });
+                            return;
+                          }
+                        }
+
+                        if (e.key === 'F2') {
+                          e.preventDefault();
+                          if (cell.kind === 'text') startEditing(rIdx, cIdx);
+                        } else if (e.key === 'Enter' && e.shiftKey) {
+                          e.preventDefault();
+                          if (cell.kind === 'text') startEditing(rIdx, cIdx, `${cell.raw}\n`);
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const target = findNextVisibleCell(block, rIdx, cIdx, e.shiftKey ? 'up' : 'down');
+                          if (target) {
+                            selectAndFocusCell(target.row, target.col);
+                          }
+                        } else if (e.key === 'Tab') {
+                          e.preventDefault();
+                          const dir = e.shiftKey ? 'left' : 'right';
+                          const target = findNextVisibleCell(block, rIdx, cIdx, dir);
+                          if (target) {
+                            selectAndFocusCell(target.row, target.col);
+                          } else if (!e.shiftKey) {
+                            const nextTbl = insertTableRow(block, 'last', rIdx);
+                            onUpdateBlock(nextTbl);
+                            onSelectCell({ blockId: block.id, row: rIdx + 1, col: 0 });
+                            onSelectRange?.(null);
+                            requestAnimationFrame(() => cellDomRefs.current[`${rIdx + 1}:0`]?.focus());
+                          }
+                        } else if (e.altKey && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+                          e.preventDefault();
+                          const dir =
+                            e.key === 'ArrowUp'
+                              ? 'up'
+                              : e.key === 'ArrowDown'
+                              ? 'down'
+                              : e.key === 'ArrowLeft'
+                              ? 'left'
+                              : 'right';
+                          const res = shiftTableCell(block, rIdx, cIdx, dir);
+                          onUpdateBlock(res.table);
+                          selectAndFocusCell(res.nextRow, res.nextCol);
+                        } else if (e.shiftKey && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+                          e.preventDefault();
+                          const baseEndR = normalizedSelection ? selectedRange!.endRow : rIdx;
+                          const baseEndC = normalizedSelection ? selectedRange!.endCol : cIdx;
+                          const nextEndR =
+                            e.key === 'ArrowUp'
+                              ? Math.max(0, baseEndR - 1)
+                              : e.key === 'ArrowDown'
+                              ? Math.min(block.rows.length - 1, baseEndR + 1)
+                              : baseEndR;
+                          const nextEndC =
+                            e.key === 'ArrowLeft'
+                              ? Math.max(0, baseEndC - 1)
+                              : e.key === 'ArrowRight'
+                              ? Math.min(colCount - 1, baseEndC + 1)
+                              : baseEndC;
+                          onSelectRange?.({
+                            blockId: block.id,
+                            startRow: rIdx,
+                            startCol: cIdx,
+                            endRow: nextEndR,
+                            endCol: nextEndC,
+                          });
+                        } else if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          const t = findNextVisibleCell(block, rIdx, cIdx, 'down');
+                          if (t) selectAndFocusCell(t.row, t.col);
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          const t = findNextVisibleCell(block, rIdx, cIdx, 'up');
+                          if (t) selectAndFocusCell(t.row, t.col);
+                        } else if (e.key === 'ArrowRight') {
+                          e.preventDefault();
+                          const t = findNextVisibleCell(block, rIdx, cIdx, 'right');
+                          if (t) selectAndFocusCell(t.row, t.col);
+                        } else if (e.key === 'ArrowLeft') {
+                          e.preventDefault();
+                          const t = findNextVisibleCell(block, rIdx, cIdx, 'left');
+                          if (t) selectAndFocusCell(t.row, t.col);
+                        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+                          e.preventDefault();
+                          copySelectionToClipboard(rIdx, cIdx);
+                        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+                          e.preventDefault();
+                          const rangeToFill =
+                            normalizedSelection && selectedRange && selectedRange.endRow > selectedRange.startRow
+                              ? selectedRange
+                              : rIdx > 0
+                              ? {
+                                  blockId: block.id,
+                                  startRow: rIdx - 1,
+                                  startCol: cIdx,
+                                  endRow: rIdx,
+                                  endCol: cIdx,
+                                }
+                              : null;
+                          if (rangeToFill) {
+                            onUpdateBlock(fillDownTableColumn(block, rangeToFill));
+                          }
+                        } else if (e.key === 'Delete' || e.key === 'Backspace') {
+                          e.preventDefault();
+                          clearSelectedCells(rIdx, cIdx);
+                        } else if (
+                          cell.kind === 'text' &&
+                          e.key.length === 1 &&
+                          !e.ctrlKey &&
+                          !e.metaKey &&
+                          !e.altKey
+                        ) {
+                          e.preventDefault();
+                          startEditing(rIdx, cIdx, e.key);
+                        }
+                      }}
+                    >
+                      {isCellSelected && (
+                        <span className="cell-coord-tag no-print">
+                          {formatCellRef(cIdx, rIdx)}
+                          {cell.lockedFixed ? ' 🔒' : ''}
+                        </span>
+                      )}
+
+                      {cell.kind === 'checkbox' ? (
+                        <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                          <TriCheckbox
+                            state={cell.checkState}
+                            onChange={(next) => updateCell(rIdx, cIdx, { checkState: next })}
+                          />
+                        </div>
+                      ) : isEditing ? (
+                        <div style={{ position: 'relative' }}>
+                          <textarea
+                            ref={inlineInputRef}
+                            autoFocus
+                            rows={Math.max(1, draftValue.split('\n').length)}
+                            className="cell-input-inline cell-textarea-inline"
+                            value={draftValue}
+                            onChange={(e) => setDraftValue(e.target.value)}
+                            onBlur={() => commitEdit(rIdx, cIdx)}
+                            onKeyDown={(e) => {
+                              const mod = e.ctrlKey || e.metaKey;
+                              if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+                                if (draftValue === cell.raw && onUndo) {
+                                  e.preventDefault();
+                                  setEditingCoord(null);
+                                  onUndo();
+                                }
+                                return;
+                              }
+                              if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
+                                if (draftValue === cell.raw && onRedo) {
+                                  e.preventDefault();
+                                  setEditingCoord(null);
+                                  onRedo();
+                                }
+                                return;
+                              }
+                              if (mod && ['b', 'i', 'u', 'l', 'e', 'r'].includes(e.key.toLowerCase())) {
+                                e.preventDefault();
+                                const k = e.key.toLowerCase();
+                                if (k === 'b') patchTargetCells(rIdx, cIdx, { bold: !cell.bold });
+                                else if (k === 'i') patchTargetCells(rIdx, cIdx, { italic: !cell.italic });
+                                else if (k === 'u') patchTargetCells(rIdx, cIdx, { underline: !cell.underline });
+                                else if (k === 'l') patchTargetCells(rIdx, cIdx, { align: 'left' });
+                                else if (k === 'e') patchTargetCells(rIdx, cIdx, { align: 'center' });
+                                else if (k === 'r') patchTargetCells(rIdx, cIdx, { align: 'right' });
+                                return;
+                              }
+                              if (e.key === 'Enter' && e.shiftKey) {
+                                return;
+                              }
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                commitEdit(rIdx, cIdx, 'down');
+                              } else if (e.key === 'Tab') {
+                                e.preventDefault();
+                                if (
+                                  formulaSuggestions.length > 0 &&
+                                  draftValue.trim().startsWith('=') &&
+                                  /[A-Za-z]$/.test(draftValue.trim())
+                                ) {
+                                  applyFormulaSuggestion(formulaSuggestions[0].template);
+                                } else {
+                                  commitEdit(rIdx, cIdx, e.shiftKey ? 'left' : 'right');
+                                }
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setEditingCoord(null);
+                                focusCellDom(rIdx, cIdx);
+                              }
+                            }}
+                          />
+                          {formulaSuggestions.length > 0 && (
+                            <div
+                              className="formula-autocomplete-menu no-print"
+                              onMouseDown={(e) => e.preventDefault()}
+                            >
+                              <div className="formula-ac-hint">
+                                Click cells/drag range to insert refs · Click a function:
+                              </div>
+                              {formulaSuggestions.map((item) => (
+                                <button
+                                  key={item.name}
+                                  type="button"
+                                  className="formula-ac-item"
+                                  onClick={() => applyFormulaSuggestion(item.template)}
+                                >
+                                  <span className="formula-ac-name">{item.syntax}</span>
+                                  <span className="formula-ac-desc">{item.description}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : !isMeasurement && cell.options && cell.options.length > 0 && !isEditing ? (
+                        <select
+                          className="cell-input-inline cell-option-select"
+                          value={cell.raw}
+                          onChange={(e) => updateCell(rIdx, cIdx, { raw: e.target.value })}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            startEditing(rIdx, cIdx);
+                          }}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <option value="">-- Select --</option>
+                          {cell.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                          {cell.raw && !cell.options.includes(cell.raw) && (
+                            <option value={cell.raw}>{cell.raw}</option>
+                          )}
+                        </select>
+                      ) : (
+                        <span
+                          title={
+                            cell.validation?.mode === 'range'
+                              ? `Tolerance: ${cell.validation.min ?? '-∞'} to ${cell.validation.max ?? '+∞'}`
+                              : ev?.isFormula
+                              ? `Formula: ${cell.raw}`
+                              : undefined
+                          }
+                          style={{
+                            display: 'block',
+                            minHeight: '1.2em',
+                            overflow: wrapEnabled ? undefined : 'hidden',
+                            textOverflow: wrapEnabled ? undefined : 'ellipsis',
+                          }}
+                        >
+                          {ev?.display ?? cell.raw}
+                        </span>
+                      )}
+
+                      {/* Vertical Column Border Drag + Double-Click Auto-Fit Handle (on all rows) */}
+                      {!isMeasurement && borderColIndex < colCount - 1 && (
+                        <div
+                          className="col-resize-handle no-print"
+                          title="Drag to resize column width · Double-click to auto-fit column"
+                          onMouseDown={(e) => handleColResizeStart(e, borderColIndex)}
+                          onDoubleClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            autoFitColumnWidth(borderColIndex);
+                          }}
+                        />
+                      )}
+
+                      {/* Horizontal Row Border Drag + Double-Click Auto-Fit Handle */}
+                      {!isMeasurement && (
+                        <div
+                          className="row-resize-handle no-print"
+                          title="Drag to resize row height · Double-click to auto-fit row"
+                          onMouseDown={(e) => handleRowResizeStart(e, rIdx)}
+                          onDoubleClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            autoFitRowHeight(rIdx);
+                          }}
+                        />
+                      )}
+                    </Tag>
+                  );
+                })}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+
+      {!isMeasurement && (isBlockSelected || isSelectedBlock) && (
+        <>
+          <div className="resize-handle nw no-print" onMouseDown={(e) => startTableResize(e, 'nw')} />
+          <div className="resize-handle ne no-print" onMouseDown={(e) => startTableResize(e, 'ne')} />
+          <div className="resize-handle sw no-print" onMouseDown={(e) => startTableResize(e, 'sw')} />
+          <div className="resize-handle se no-print" onMouseDown={(e) => startTableResize(e, 'se')} />
+          <div className="resize-handle e no-print" onMouseDown={(e) => startTableResize(e, 'e')} />
+          <div className="resize-handle s no-print" onMouseDown={(e) => startTableResize(e, 's')} />
+        </>
+      )}
+      </div>
+
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          className="popover-menu no-print"
+          style={{
+            position: 'fixed',
+            top: Math.min(window.innerHeight - 400, contextMenu.y),
+            left: Math.min(window.innerWidth - 245, contextMenu.x),
+            width: 235,
+            maxHeight: 390,
+            overflowY: 'auto',
+            zIndex: 120,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 2,
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b', padding: '2px 6px' }}>
+            Cell {formatCellRef(contextMenu.col, contextMenu.row)} Actions
+          </div>
+          {selectionHasSpan && selectedRange && (
+            <button
+              className="tool-btn active"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                onUpdateBlock(mergeTableCells(block, selectedRange));
+                setContextMenu(null);
+              }}
+            >
+              Merge Selected Cells
+            </button>
+          )}
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(splitTableCell(block, contextMenu.row, contextMenu.col));
+              setContextMenu(null);
+            }}
+          >
+            {(activeContextCell?.colSpan ?? 1) > 1 || (activeContextCell?.rowSpan ?? 1) > 1
+              ? 'Unmerge / Split Cell'
+              : 'Split Cell (Insert Adjacent Col)'}
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              const currWrap = activeContextCell?.wrapText !== false;
+              patchTargetCells(contextMenu.row, contextMenu.col, { wrapText: !currWrap });
+              setContextMenu(null);
+            }}
+          >
+            {activeContextCell?.wrapText === false ? 'Enable Text Wrap' : 'Disable Text Wrap (No Wrap)'}
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              patchTargetCells(contextMenu.row, contextMenu.col, {
+                lockedFixed: !activeContextCell?.lockedFixed,
+              });
+              setContextMenu(null);
+            }}
+          >
+            {activeContextCell?.lockedFixed ? 'Unlock Fixed Template Cell' : 'Mark Fixed Value (Next Version)'}
+          </button>
+          {selectionHasSpan && selectedRange && (
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                onUpdateBlock(fillDownTableColumn(block, selectedRange));
+                setContextMenu(null);
+              }}
+            >
+              Fill Down Values/Formulas (Ctrl+D)
+            </button>
+          )}
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableRow(block, 'above', contextMenu.row));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Row Above
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableRow(block, 'below', contextMenu.row));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Row Below
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableRowAtExactFirst(block));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Row First (Top)
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableRow(block, 'last', contextMenu.row));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Row Last (Bottom)
+          </button>
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableColumn(block, 'left', contextMenu.col));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Column Left
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableColumn(block, 'right', contextMenu.col));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Column Right
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableColumn(block, 'first', contextMenu.col));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Column First
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableColumn(block, 'last', contextMenu.col));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Column Last
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(insertTableColumn(block, 'right', contextMenu.col, 'checkbox'));
+              setContextMenu(null);
+            }}
+          >
+            + Insert Checkbox Column (✓/✗)
+          </button>
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.row <= 0}
+              onClick={() => {
+                const res = shiftTableCell(block, contextMenu.row, contextMenu.col, 'up');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: res.nextRow, col: res.nextCol });
+                setContextMenu(null);
+              }}
+            >
+              ↑ Cell Up
+            </button>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.row >= block.rows.length - 1}
+              onClick={() => {
+                const res = shiftTableCell(block, contextMenu.row, contextMenu.col, 'down');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: res.nextRow, col: res.nextCol });
+                setContextMenu(null);
+              }}
+            >
+              ↓ Cell Down
+            </button>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.col <= 0}
+              onClick={() => {
+                const res = shiftTableCell(block, contextMenu.row, contextMenu.col, 'left');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: res.nextRow, col: res.nextCol });
+                setContextMenu(null);
+              }}
+            >
+              ← Cell Left
+            </button>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.col >= colCount - 1}
+              onClick={() => {
+                const res = shiftTableCell(block, contextMenu.row, contextMenu.col, 'right');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: res.nextRow, col: res.nextCol });
+                setContextMenu(null);
+              }}
+            >
+              → Cell Right
+            </button>
+          </div>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onSetSwapPendingCell?.({ blockId: block.id, row: contextMenu.row, col: contextMenu.col });
+              setContextMenu(null);
+            }}
+          >
+            ⇄ Swap Cell With Another...
+          </button>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.row <= 0}
+              onClick={() => {
+                const res = moveTableRow(block, contextMenu.row, 'up');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: res.nextRow, col: contextMenu.col });
+                setContextMenu(null);
+              }}
+            >
+              ↑ Move Row
+            </button>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.row >= block.rows.length - 1}
+              onClick={() => {
+                const res = moveTableRow(block, contextMenu.row, 'down');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: res.nextRow, col: contextMenu.col });
+                setContextMenu(null);
+              }}
+            >
+              ↓ Move Row
+            </button>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.col <= 0}
+              onClick={() => {
+                const res = moveTableColumn(block, contextMenu.col, 'left');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: contextMenu.row, col: res.nextCol });
+                setContextMenu(null);
+              }}
+            >
+              ← Move Col
+            </button>
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start', fontSize: 11 }}
+              disabled={contextMenu.col >= colCount - 1}
+              onClick={() => {
+                const res = moveTableColumn(block, contextMenu.col, 'right');
+                onUpdateBlock(res.table);
+                onSelectCell({ blockId: block.id, row: contextMenu.row, col: res.nextCol });
+                setContextMenu(null);
+              }}
+            >
+              → Move Col
+            </button>
+          </div>
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              const c = block.rows[contextMenu.row][contextMenu.col];
+              updateCell(contextMenu.row, contextMenu.col, {
+                kind: c.kind === 'checkbox' ? 'text' : 'checkbox',
+                align: c.kind === 'checkbox' ? 'left' : 'center',
+              });
+              setContextMenu(null);
+            }}
+          >
+            Toggle Text / Checkbox Cell
+          </button>
+          <button
+            className="tool-btn danger"
+            style={{ justifyContent: 'flex-start' }}
+            disabled={block.rows.length <= 1}
+            onClick={() => {
+              onUpdateBlock(deleteTableRow(block, contextMenu.row));
+              setContextMenu(null);
+            }}
+          >
+            Delete Row
+          </button>
+          <button
+            className="tool-btn danger"
+            style={{ justifyContent: 'flex-start' }}
+            disabled={colCount <= 1}
+            onClick={() => {
+              onUpdateBlock(deleteTableColumn(block, contextMenu.col));
+              setContextMenu(null);
+            }}
+          >
+            Delete Column
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

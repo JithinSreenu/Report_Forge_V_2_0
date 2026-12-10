@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="rfBg" x1="16" y1="12" x2="240" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e3a8a"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="rfAccent" x1="128" y1="128" x2="216" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="rfGold" x1="56" y1="42" x2="180" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="url(#rfBg)" stroke="#3b82f6" stroke-width="5"/>
+  <path d="M62 42H154L194 82V198C194 206.837 186.837 214 178 214H62C53.1634 214 46 206.837 46 198V58C46 49.1634 53.1634 42 62 42Z" fill="#f8fafc"/>
+  <path d="M154 42L194 82H164C158.477 82 154 77.5228 154 72V42Z" fill="#93c5fd"/>
+  <rect x="64" y="64" width="76" height="14" rx="4" fill="url(#rfGold)"/>
+  <rect x="64" y="92" width="110" height="8" rx="4" fill="#cbd5e1"/>
+  <rect x="64" y="114" width="110" height="58" rx="6" fill="#eff6ff"/>
+  <line x1="65" y1="134" x2="173" y2="134" stroke="#93c5fd" stroke-width="3.5"/>
+  <line x1="65" y1="153" x2="173" y2="153" stroke="#cbd5e1" stroke-width="3"/>
+  <line x1="112" y1="115" x2="112" y2="171" stroke="#93c5fd" stroke-width="3.5"/>
+  <rect x="64" y="114" width="110" height="58" rx="6" stroke="#60a5fa" stroke-width="4"/>
+  <rect x="64" y="186" width="66" height="8" rx="4" fill="#94a3b8"/>
+  <circle cx="182" cy="182" r="44" fill="url(#rfAccent)" stroke="#ffffff" stroke-width="6"/>
+  <path d="M161 182L175 196L205 166" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,2897 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  BookMarked,
+  ClipboardPaste,
+  Copy,
+  Download,
+  FileCode2,
+  FolderOpen,
+  GripVertical,
+  HelpCircle,
+  LayoutTemplate,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Printer,
+  Redo2,
+  ScanText,
+  Scissors,
+  Search,
+  Sun,
+  Trash2,
+  Undo2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import logoSvg from './assets/reportforge-logo.svg';
+import { BatchReportModal } from './components/BatchReportModal';
+import { BlockRenderer } from './components/BlockRenderer';
+import { DocumentImportModal } from './components/DocumentImportModal';
+import { FormulaBar } from './components/FormulaBar';
+import { MenuBar, type TopMenuDefinition } from './components/MenuBar';
+import {
+  AboutModal,
+  FindReplaceModal,
+  FormulaHelpModal,
+  ShortcutsModal,
+  TemplatesModal,
+  WatermarkModal,
+} from './components/Modals';
+import { RibbonToolbar, type RibbonTab } from './components/RibbonToolbar';
+import type { ActiveCellSelection } from './components/TableBlockView';
+import { TemplateLibraryModal } from './components/TemplateLibraryModal';
+import { createStandardReportDocument, DEFAULT_PAGE_SETUP, DEFAULT_REPORT_SETTINGS } from './data/defaultReport';
+import type { CheckState, DocBlock, ParagraphBlock, ReportDocument, TableBlock, WatermarkConfig } from './types/document';
+import {
+  exportCsvTables,
+  exportExcelWorkbook,
+  exportMarkdownReport,
+  exportNativeRfg,
+  exportProjectJson,
+  exportStandaloneReportHtml,
+  exportWordDocHtml,
+} from './utils/exportHelpers';
+import { detectAutoRange } from './utils/formulaCatalog';
+import { runOfflineOcrDetailed } from './utils/offlineOcr';
+import {
+  computeHeadingNumbers,
+  computePageNumberLabel,
+  computeTocEntries,
+  detectFreeMoveCollisions,
+  getPageDimensionsMm,
+  getPageGeometryPx,
+  paginateBlocks,
+  shouldRenderHeaderFooterBand,
+  stripHtmlToText,
+  type BlockMeasurements,
+} from './utils/paginationEngine';
+import { applyInlineCommand, clearInlineFormatting } from './utils/richText';
+import {
+  createCell,
+  createRevisionBlock,
+  createStampBlock,
+  createTableBlock,
+  createTextBoxBlock,
+  deleteTableColumn,
+  deleteTableRow,
+  insertTableColumn,
+  insertTableRow,
+  insertTableRowAtExactFirst,
+  mergeTableCells,
+  nextId,
+  normalizeCellRange,
+  splitTableCell,
+  type CellRangeSelection,
+} from './utils/tableOps';
+import { resetDocumentVariableValues } from './utils/templateLibrary';
+import './App.css';
+
+const STORAGE_KEY = 'reportforge_doc_v1';
+const THEME_STORAGE_KEY = 'reportforge_theme_v1';
+
+function loadInitialDocument(): ReportDocument {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ReportDocument;
+      if (parsed && Array.isArray(parsed.blocks) && parsed.pageSetup && parsed.defaults) {
+        return parsed;
+      }
+    }
+  } catch {
+    // fallback to default
+  }
+  return createStandardReportDocument();
+}
+
+export function App() {
+  const [history, setHistory] = useState<{
+    past: ReportDocument[];
+    present: ReportDocument;
+    future: ReportDocument[];
+  }>(() => ({
+    past: [],
+    present: loadInitialDocument(),
+    future: [],
+  }));
+  const doc = history.present;
+  const past = history.past;
+  const future = history.future;
+  const [blockClipboard, setBlockClipboard] = useState<DocBlock | null>(null);
+  const [activeTab, setActiveTab] = useState<RibbonTab>('home');
+  const [activeBlockId, setActiveBlockId] = useState<string | null>(null);
+  const [activeCell, setActiveCell] = useState<ActiveCellSelection | null>(null);
+  const [selectedRange, setSelectedRange] = useState<CellRangeSelection | null>(null);
+  const [swapPendingCell, setSwapPendingCell] = useState<ActiveCellSelection | null>(null);
+  const [formulaDraft, setFormulaDraft] = useState('');
+  const [isFormulaFocused, setIsFormulaFocused] = useState(false);
+
+  const [zoom, setZoom] = useState<number>(1);
+  const [showSidebar, setShowSidebar] = useState<boolean>(true);
+  const [showRibbon, setShowRibbon] = useState<boolean>(true);
+  const [showMarginGuides, setShowMarginGuides] = useState<boolean>(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
+  const [saveBadge, setSaveBadge] = useState<string>('Auto-saved');
+
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [showFindReplace, setShowFindReplace] = useState(false);
+  const [showWatermarkModal, setShowWatermarkModal] = useState(false);
+  const [showFormulaHelp, setShowFormulaHelp] = useState(false);
+  const [showAbout, setShowAbout] = useState(false);
+  const [showDocImport, setShowDocImport] = useState(false);
+  const [showBatchGenerator, setShowBatchGenerator] = useState(false);
+  const [highlightFixedVar, setHighlightFixedVar] = useState(false);
+  const [templateLibState, setTemplateLibState] = useState<{
+    open: boolean;
+    mode: 'browse' | 'save-table' | 'save-report';
+    table?: TableBlock | null;
+  }>({ open: false, mode: 'browse', table: null });
+
+  const [draggingBlockId, setDraggingBlockId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<{ blockId: string; pos: 'top' | 'bottom' } | null>(null);
+
+  const [measurements, setMeasurements] = useState<BlockMeasurements>({ heights: {}, tables: {} });
+  const measureRef = useRef<HTMLDivElement>(null);
+  const pagesContainerRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const commitDoc = useCallback((updater: (prev: ReportDocument) => ReportDocument) => {
+    setHistory((h) => {
+      const next = updater(h.present);
+      if (next === h.present) return h;
+      return {
+        past: [...h.past, h.present],
+        present: { ...next, updatedAt: new Date().toISOString() },
+        future: [],
+      };
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setHistory((h) => {
+      if (h.past.length === 0) return h;
+      const previous = h.past[h.past.length - 1];
+      return {
+        past: h.past.slice(0, -1),
+        present: previous,
+        future: [h.present, ...h.future],
+      };
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistory((h) => {
+      if (h.future.length === 0) return h;
+      const next = h.future[0];
+      return {
+        past: [...h.past, h.present],
+        present: next,
+        future: h.future.slice(1),
+      };
+    });
+  }, []);
+
+  // Electron OS .rfg double-click opener hook
+  useEffect(() => {
+    window.rfgDesktop?.onOpenedFile?.(({ content }) => {
+      try {
+        const parsed = JSON.parse(content) as ReportDocument | { document?: ReportDocument };
+        const candidate = 'document' in parsed && parsed.document ? parsed.document : (parsed as ReportDocument);
+        if (candidate && Array.isArray(candidate.blocks)) {
+          commitDoc(() => candidate);
+        }
+      } catch {
+        // ignore invalid file
+      }
+    });
+  }, [commitDoc]);
+
+  // Auto-save theme preference
+  useEffect(() => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [darkMode]);
+
+  // Auto-save to localStorage
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(doc));
+        setSaveBadge('Saved locally');
+      } catch {
+        setSaveBadge('Storage full');
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [doc]);
+
+  const geometry = useMemo(() => getPageGeometryPx(doc.pageSetup), [doc.pageSetup]);
+  const pageDimsMm = useMemo(
+    () => getPageDimensionsMm(doc.pageSetup.size, doc.pageSetup.orientation, doc.pageSetup.customSizeMm),
+    [doc.pageSetup.customSizeMm, doc.pageSetup.orientation, doc.pageSetup.size]
+  );
+
+  // Measure blocks accurately in hidden offscreen sandbox
+  const measureAllBlocks = useCallback(() => {
+    const container = measureRef.current;
+    if (!container) return;
+
+    const heights: Record<string, number> = {};
+    const tables: Record<string, { captionHeight: number; headerHeight: number; rowHeights: number[] }> = {};
+
+    const items = container.querySelectorAll<HTMLElement>('[data-measure-block-id]');
+    items.forEach((el) => {
+      const id = el.dataset.measureBlockId;
+      if (!id) return;
+      heights[id] = Math.ceil(el.getBoundingClientRect().height);
+
+      const tblWrap = el.querySelector<HTMLElement>('[data-table-block-id]');
+      if (tblWrap) {
+        const capEl = tblWrap.querySelector<HTMLElement>('[data-table-caption]');
+        const captionHeight = capEl ? Math.ceil(capEl.getBoundingClientRect().height) + 6 : 0;
+        const rowEls = tblWrap.querySelectorAll<HTMLTableRowElement>('tr[data-table-row-index]');
+        const rowHeights: number[] = [];
+        rowEls.forEach((tr) => {
+          rowHeights.push(Math.ceil(tr.getBoundingClientRect().height));
+        });
+        const headerHeight = rowHeights[0] ?? 32;
+        tables[id] = { captionHeight, headerHeight, rowHeights };
+      }
+    });
+
+    setMeasurements((prev) => {
+      const prevKeys = Object.keys(prev.heights);
+      const nextKeys = Object.keys(heights);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((k) => prev.heights[k] === heights[k] && JSON.stringify(prev.tables[k]) === JSON.stringify(tables[k]))
+      ) {
+        return prev;
+      }
+      return { heights, tables };
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    measureAllBlocks();
+  }, [doc.blocks, doc.defaults, geometry.contentWidthPx, measureAllBlocks]);
+
+  useEffect(() => {
+    const container = measureRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      measureAllBlocks();
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [measureAllBlocks]);
+
+  const pages = useMemo(
+    () => paginateBlocks(doc.blocks, measurements, geometry.contentHeightPx),
+    [doc.blocks, geometry.contentHeightPx, measurements]
+  );
+
+  const headingNumbers = useMemo(
+    () => computeHeadingNumbers(doc.blocks, doc.defaults.autoNumberHeadings),
+    [doc.blocks, doc.defaults.autoNumberHeadings]
+  );
+
+  const tocEntries = useMemo(
+    () => computeTocEntries(doc.blocks, pages, doc.defaults, doc.pageSetup.pageNumbers, 3),
+    [doc.blocks, doc.defaults, doc.pageSetup.pageNumbers, pages]
+  );
+
+  const paragraphNumbers = useMemo(() => {
+    const map: Record<string, number> = {};
+    let counter = 0;
+    for (const b of doc.blocks) {
+      if (b.type === 'paragraph' && b.listType === 'numbered') {
+        counter += 1;
+        map[b.id] = counter;
+      } else if (b.type !== 'paragraph' || b.listType !== 'numbered') {
+        counter = 0;
+      }
+    }
+    return map;
+  }, [doc.blocks]);
+
+  const activeBlock = useMemo(
+    () => doc.blocks.find((b) => b.id === activeBlockId) ?? null,
+    [activeBlockId, doc.blocks]
+  );
+
+  const allTables = useMemo(
+    () => doc.blocks.filter((b): b is TableBlock => b.type === 'table'),
+    [doc.blocks]
+  );
+
+  const freeMoveWarnings = useMemo(
+    () => detectFreeMoveCollisions(doc.blocks, doc.pageSetup.headerFooter, geometry),
+    [doc.blocks, doc.pageSetup.headerFooter, geometry]
+  );
+
+  const activeTable = useMemo(() => {
+    if (activeBlock?.type === 'table') return activeBlock as TableBlock;
+    if (activeCell) {
+      return (doc.blocks.find((b) => b.id === activeCell.blockId && b.type === 'table') as TableBlock) ?? null;
+    }
+    return null;
+  }, [activeBlock, activeCell, doc.blocks]);
+
+  const updateBlock = useCallback(
+    (next: DocBlock) => {
+      commitDoc((prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((b) => (b.id === next.id ? next : b)),
+      }));
+    },
+    [commitDoc]
+  );
+
+  const insertBlockAfterActive = useCallback(
+    (newBlock: DocBlock) => {
+      commitDoc((prev) => {
+        const idx = activeBlockId ? prev.blocks.findIndex((b) => b.id === activeBlockId) : -1;
+        const copy = [...prev.blocks];
+        if (idx >= 0) copy.splice(idx + 1, 0, newBlock);
+        else copy.push(newBlock);
+        return { ...prev, blocks: copy };
+      });
+      setActiveBlockId(newBlock.id);
+      if (newBlock.type === 'table') {
+        setActiveCell({ blockId: newBlock.id, row: 0, col: 0 });
+        setActiveTab('table');
+      }
+    },
+    [activeBlockId, commitDoc]
+  );
+
+  const addParagraphAfter = useCallback(
+    (blockId: string, initialHtml = '') => {
+      const source = doc.blocks.find((b) => b.id === blockId);
+      const listType = source?.type === 'paragraph' ? source.listType : 'none';
+      const newPara: ParagraphBlock = {
+        id: nextId('p'),
+        type: 'paragraph',
+        html: initialHtml,
+        align: 'left',
+        listType,
+        indent: source?.type === 'paragraph' ? source.indent : 0,
+      };
+      commitDoc((prev) => {
+        const idx = prev.blocks.findIndex((b) => b.id === blockId);
+        const copy = [...prev.blocks];
+        copy.splice(idx >= 0 ? idx + 1 : copy.length, 0, newPara);
+        return { ...prev, blocks: copy };
+      });
+      setActiveBlockId(newPara.id);
+      setTimeout(() => {
+        const el = document.querySelector<HTMLElement>(`[data-block-id="${newPara.id}"]`);
+        el?.focus();
+      }, 20);
+    },
+    [commitDoc, doc.blocks]
+  );
+
+  const insertBlockRelative = useCallback(
+    (anchorBlockId: string | null, placement: 'before' | 'after', newBlock: DocBlock) => {
+      commitDoc((prev) => {
+        const copy = [...prev.blocks];
+        if (!anchorBlockId) {
+          copy.push(newBlock);
+        } else {
+          const idx = copy.findIndex((b) => b.id === anchorBlockId);
+          if (idx < 0) copy.push(newBlock);
+          else copy.splice(placement === 'before' ? idx : idx + 1, 0, newBlock);
+        }
+        return { ...prev, blocks: copy };
+      });
+      setActiveBlockId(newBlock.id);
+      if (newBlock.type === 'table') {
+        setActiveCell({ blockId: newBlock.id, row: 0, col: 0 });
+        setActiveTab('table');
+      } else if (newBlock.type === 'paragraph' || newBlock.type === 'heading') {
+        setTimeout(() => {
+          const el = document.querySelector<HTMLElement>(`[data-block-id="${newBlock.id}"]`);
+          el?.focus();
+        }, 25);
+      }
+    },
+    [commitDoc]
+  );
+
+  const splitParagraph = useCallback(
+    (blockId: string, beforeHtml: string, afterHtml: string) => {
+      const source = doc.blocks.find((b) => b.id === blockId);
+      const listType = source?.type === 'paragraph' ? source.listType : 'none';
+      const newPara: ParagraphBlock = {
+        id: nextId('p'),
+        type: 'paragraph',
+        html: afterHtml,
+        align: source?.type === 'paragraph' ? source.align : 'left',
+        fontFamily: source?.type === 'paragraph' ? source.fontFamily : undefined,
+        fontSize: source?.type === 'paragraph' ? source.fontSize : undefined,
+        color: source?.type === 'paragraph' ? source.color : undefined,
+        lineHeight: source?.type === 'paragraph' ? source.lineHeight : undefined,
+        listType,
+        indent: source?.type === 'paragraph' ? source.indent : 0,
+      };
+      commitDoc((prev) => {
+        const idx = prev.blocks.findIndex((b) => b.id === blockId);
+        if (idx < 0) return prev;
+        const copy = [...prev.blocks];
+        const curr = copy[idx];
+        if (curr.type === 'paragraph') {
+          copy[idx] = { ...curr, html: beforeHtml };
+        }
+        copy.splice(idx + 1, 0, newPara);
+        return { ...prev, blocks: copy };
+      });
+      setActiveBlockId(newPara.id);
+      setTimeout(() => {
+        const el = document.querySelector<HTMLElement>(`[data-block-id="${newPara.id}"]`);
+        el?.focus();
+      }, 20);
+    },
+    [commitDoc, doc.blocks]
+  );
+
+  const backspaceEmptyBlock = useCallback(
+    (blockId: string) => {
+      const idx = doc.blocks.findIndex((b) => b.id === blockId);
+      if (idx <= 0 || doc.blocks.length <= 1) return;
+      const prevBlock = doc.blocks[idx - 1];
+      commitDoc((prev) => ({
+        ...prev,
+        blocks: prev.blocks.filter((b) => b.id !== blockId),
+      }));
+      setActiveBlockId(prevBlock.id);
+      setTimeout(() => {
+        const el = document.querySelector<HTMLElement>(`[data-block-id="${prevBlock.id}"]`);
+        if (el) {
+          el.focus();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        }
+      }, 20);
+    },
+    [commitDoc, doc.blocks]
+  );
+
+  const reorderBlock = useCallback(
+    (sourceId: string, targetId: string, pos: 'top' | 'bottom') => {
+      if (sourceId === targetId) return;
+      commitDoc((prev) => {
+        const srcIdx = prev.blocks.findIndex((b) => b.id === sourceId);
+        if (srcIdx < 0) return prev;
+        const copy = [...prev.blocks];
+        const [moved] = copy.splice(srcIdx, 1);
+        const tgtIdx = copy.findIndex((b) => b.id === targetId);
+        if (tgtIdx < 0) {
+          copy.push(moved);
+        } else {
+          copy.splice(pos === 'top' ? tgtIdx : tgtIdx + 1, 0, moved);
+        }
+        return { ...prev, blocks: copy };
+      });
+      setActiveBlockId(sourceId);
+    },
+    [commitDoc]
+  );
+
+  const moveBlock = (blockId: string, dir: -1 | 1) => {
+    commitDoc((prev) => {
+      const idx = prev.blocks.findIndex((b) => b.id === blockId);
+      if (idx < 0) return prev;
+      const target = idx + dir;
+      if (target < 0 || target >= prev.blocks.length) return prev;
+      const copy = [...prev.blocks];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(target, 0, item);
+      return { ...prev, blocks: copy };
+    });
+  };
+
+  const deleteBlock = useCallback(
+    (blockId: string) => {
+      commitDoc((prev) => {
+        if (prev.blocks.length <= 1) return prev;
+        return { ...prev, blocks: prev.blocks.filter((b) => b.id !== blockId) };
+      });
+      setActiveBlockId((curr) => (curr === blockId ? null : curr));
+      setActiveCell((curr) => (curr?.blockId === blockId ? null : curr));
+    },
+    [commitDoc]
+  );
+
+  const copyBlock = useCallback(
+    (blockId: string) => {
+      const blk = doc.blocks.find((b) => b.id === blockId);
+      if (!blk) return;
+      const clone = structuredClone(blk);
+      setBlockClipboard(clone);
+    },
+    [doc.blocks]
+  );
+
+  const cutBlock = useCallback(
+    (blockId: string) => {
+      const blk = doc.blocks.find((b) => b.id === blockId);
+      if (!blk || doc.blocks.length <= 1) return;
+      setBlockClipboard(structuredClone(blk));
+      deleteBlock(blockId);
+    },
+    [deleteBlock, doc.blocks]
+  );
+
+  const pasteBlockRelative = useCallback(
+    (anchorBlockId: string | null, placement: 'before' | 'after' = 'after') => {
+      if (!blockClipboard) return;
+      const clone = structuredClone(blockClipboard);
+      clone.id = nextId(clone.type);
+      if ('freePosition' in clone) {
+        clone.freePosition = false;
+        clone.offsetX = 0;
+        clone.offsetY = 0;
+      }
+      insertBlockRelative(anchorBlockId, placement, clone);
+    },
+    [blockClipboard, insertBlockRelative]
+  );
+
+  const moveBlockToPhysicalPage = useCallback(
+    (blockId: string, targetPhysicalPage: number, clientY?: number) => {
+      const targetPageObj = pages.find((p) => p.physicalPage === targetPhysicalPage);
+      if (!targetPageObj) return;
+      commitDoc((prev) => {
+        const srcIdx = prev.blocks.findIndex((b) => b.id === blockId);
+        if (srcIdx < 0) return prev;
+        const copy = [...prev.blocks];
+        const [rawMoved] = copy.splice(srcIdx, 1);
+        const moved: DocBlock =
+          'offsetX' in rawMoved ? { ...rawMoved, offsetX: 0, offsetY: 0 } : rawMoved;
+
+        const remainingIdsOnTarget = targetPageObj.slices
+          .map((s) => s.blockId)
+          .filter((id) => id !== blockId);
+
+        if (remainingIdsOnTarget.length > 0) {
+          let insertIdx = copy.findIndex((b) => b.id === remainingIdsOnTarget[remainingIdsOnTarget.length - 1]);
+          if (clientY !== undefined) {
+            for (const candId of remainingIdsOnTarget) {
+              const el = document.querySelector<HTMLElement>(`[data-wrap-block-id="${candId}"]`);
+              if (el) {
+                const rect = el.getBoundingClientRect();
+                if (clientY < rect.top + rect.height / 2) {
+                  const foundIdx = copy.findIndex((b) => b.id === candId);
+                  if (foundIdx >= 0) {
+                    copy.splice(foundIdx, 0, moved);
+                    return { ...prev, blocks: copy };
+                  }
+                }
+              }
+            }
+          }
+          if (insertIdx >= 0) {
+            copy.splice(insertIdx + 1, 0, moved);
+            return { ...prev, blocks: copy };
+          }
+        }
+
+        // Empty page or boundary page: find blocks belonging to next page
+        const nextPageObj = pages.find((p) => p.physicalPage > targetPhysicalPage && p.slices.length > 0);
+        if (nextPageObj) {
+          const nextFirstId = nextPageObj.slices[0].blockId;
+          const nextIdx = copy.findIndex((b) => b.id === nextFirstId);
+          if (nextIdx >= 0) {
+            copy.splice(nextIdx, 0, moved);
+            return { ...prev, blocks: copy };
+          }
+        }
+        copy.push(moved);
+        return { ...prev, blocks: copy };
+      });
+      setActiveBlockId(blockId);
+    },
+    [commitDoc, pages]
+  );
+
+  const transferBlockToPageAtPoint = useCallback(
+    (blockId: string, clientX: number, clientY: number): boolean => {
+      const currentPageObj = pages.find((p) => p.slices.some((s) => s.blockId === blockId));
+      const pageEls = document.querySelectorAll<HTMLElement>('.report-page[data-physical-page]');
+      for (const pageEl of pageEls) {
+        const rect = pageEl.getBoundingClientRect();
+        if (
+          clientX >= rect.left &&
+          clientX <= rect.right &&
+          clientY >= rect.top &&
+          clientY <= rect.bottom
+        ) {
+          const targetPage = Number(pageEl.dataset.physicalPage);
+          if (Number.isFinite(targetPage) && targetPage !== currentPageObj?.physicalPage) {
+            moveBlockToPhysicalPage(blockId, targetPage, clientY);
+            return true;
+          }
+          return false;
+        }
+      }
+      return false;
+    },
+    [moveBlockToPhysicalPage, pages]
+  );
+
+  const jumpToBlock = (blockId: string) => {
+    const el = document.querySelector<HTMLElement>(`[data-wrap-block-id="${blockId}"]`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setActiveBlockId(blockId);
+  };
+
+  const jumpToPage = (physicalPage: number) => {
+    const el = document.querySelector<HTMLElement>(`[data-physical-page="${physicalPage}"]`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleFindReplace = (findText: string, replaceText: string, replaceAll: boolean): number => {
+    let totalCount = 0;
+    const escaped = findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, replaceAll ? 'g' : '');
+
+    commitDoc((prev) => {
+      let stopped = false;
+      const nextBlocks = prev.blocks.map((block) => {
+        if (!replaceAll && stopped) return block;
+        if (block.type === 'paragraph' || block.type === 'heading' || block.type === 'callout') {
+          const matches = block.html.match(new RegExp(escaped, 'g'));
+          if (matches && matches.length > 0) {
+            totalCount += replaceAll ? matches.length : 1;
+            if (!replaceAll) stopped = true;
+            return { ...block, html: block.html.replace(regex, replaceText) };
+          }
+        } else if (block.type === 'table') {
+          let changed = false;
+          const nextRows = block.rows.map((row) =>
+            row.map((cell) => {
+              if (!replaceAll && stopped) return cell;
+              if (cell.kind === 'text' && !cell.raw.startsWith('=') && cell.raw.includes(findText)) {
+                const m = cell.raw.match(new RegExp(escaped, 'g'));
+                totalCount += replaceAll ? (m?.length ?? 1) : 1;
+                if (!replaceAll) stopped = true;
+                changed = true;
+                return { ...cell, raw: cell.raw.replace(regex, replaceText) };
+              }
+              return cell;
+            })
+          );
+          if (changed) return { ...block, rows: nextRows };
+        }
+        return block;
+      });
+      return { ...prev, blocks: nextBlocks };
+    });
+    return totalCount;
+  };
+
+  // Global MS Office, Universal Delete, Block Copy/Cut/Paste & Unlimited Undo/Redo Shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ae = document.activeElement as HTMLElement | null;
+      const inModal = Boolean(ae?.closest('.modal-backdrop'));
+      if (inModal) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+
+      // Universal keyboard Delete / Backspace for selected block/object
+      if (!mod && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace')) {
+        const isNativeTextField =
+          ae instanceof HTMLInputElement ||
+          ae instanceof HTMLTextAreaElement ||
+          ae instanceof HTMLSelectElement ||
+          Boolean(ae?.isContentEditable);
+        const inTableCell = Boolean(ae?.closest('td.report-cell'));
+        if (!isNativeTextField && !inTableCell && activeBlockId) {
+          e.preventDefault();
+          deleteBlock(activeBlockId);
+          return;
+        }
+      }
+
+      if (!mod) return;
+
+      const key = e.key.toLowerCase();
+
+      // Ctrl+Delete deletes the entire active block even when inside a cell or text field
+      if (e.key === 'Delete' && activeBlockId) {
+        e.preventDefault();
+        deleteBlock(activeBlockId);
+        return;
+      }
+
+      // Save / Print / Find
+      if (key === 's') {
+        e.preventDefault();
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(doc));
+        } catch {
+          // Ignore storage restrictions on file://
+        }
+        exportNativeRfg(doc);
+        setSaveBadge('Saved .rfg');
+        return;
+      }
+      if (key === 'p') {
+        e.preventDefault();
+        window.print();
+        return;
+      }
+      if (key === 'f' || key === 'h') {
+        e.preventDefault();
+        setShowFindReplace(true);
+        return;
+      }
+
+      // Unlimited Doc-Level Undo / Redo across ALL blocks, tables, and text boxes
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      // Universal Block Copy / Cut / Paste: Ctrl+Alt+C/X/V OR Ctrl+C/X/V when not selecting text/cell
+      const isTextEditorActive =
+        ae instanceof HTMLInputElement ||
+        ae instanceof HTMLTextAreaElement ||
+        Boolean(ae?.isContentEditable) ||
+        Boolean(ae?.closest('td.report-cell'));
+      const hasInlineSelection = Boolean(window.getSelection()?.toString());
+
+      if (e.altKey && !e.shiftKey && key === 'c' && activeBlockId) {
+        e.preventDefault();
+        copyBlock(activeBlockId);
+        return;
+      }
+      if (e.altKey && !e.shiftKey && key === 'x' && activeBlockId) {
+        e.preventDefault();
+        cutBlock(activeBlockId);
+        return;
+      }
+      if (e.altKey && !e.shiftKey && key === 'v' && blockClipboard) {
+        e.preventDefault();
+        pasteBlockRelative(activeBlockId, 'after');
+        return;
+      }
+
+      if (!e.altKey && !e.shiftKey && !isTextEditorActive && !hasInlineSelection) {
+        if (key === 'c' && activeBlockId) {
+          e.preventDefault();
+          copyBlock(activeBlockId);
+          return;
+        }
+        if (key === 'x' && activeBlockId) {
+          e.preventDefault();
+          cutBlock(activeBlockId);
+          return;
+        }
+        if (key === 'v' && blockClipboard) {
+          e.preventDefault();
+          pasteBlockRelative(activeBlockId, 'after');
+          return;
+        }
+      }
+
+      // Page Break: Ctrl+Enter (let Shift+Enter inside cell/textarea pass cleanly!)
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        insertBlockAfterActive({ id: nextId('pb'), type: 'pagebreak' });
+        return;
+      }
+
+      // Inline MS Office formatting (works on TextBoxes, Headings, Paragraphs, Callouts, and Table Cells!)
+      if (key === 'b' || key === 'i' || key === 'u') {
+        if (activeTable && activeCell && activeCell.blockId === activeTable.id && !(ae?.isContentEditable)) {
+          e.preventDefault();
+          const norm =
+            selectedRange && selectedRange.blockId === activeTable.id
+              ? normalizeCellRange(selectedRange)
+              : { rMin: activeCell.row, rMax: activeCell.row, cMin: activeCell.col, cMax: activeCell.col };
+          const cur = activeTable.rows[activeCell.row]?.[activeCell.col];
+          if (cur) {
+            const patch =
+              key === 'b'
+                ? { bold: !cur.bold }
+                : key === 'i'
+                ? { italic: !cur.italic }
+                : { underline: !cur.underline };
+            const nextRows = activeTable.rows.map((r, ri) =>
+              ri >= norm.rMin && ri <= norm.rMax
+                ? r.map((c, ci) => (ci >= norm.cMin && ci <= norm.cMax && !c.mergedInto ? { ...c, ...patch } : c))
+                : r
+            );
+            updateBlock({ ...activeTable, rows: nextRows });
+          }
+          return;
+        }
+        e.preventDefault();
+        applyInlineCommand(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline');
+        return;
+      }
+      if (e.shiftKey && key === 'x') {
+        e.preventDefault();
+        applyInlineCommand('strikeThrough');
+        return;
+      }
+      if (key === 'k') {
+        e.preventDefault();
+        const url = window.prompt('Enter hyperlink URL:', 'https://');
+        if (url) applyInlineCommand('createLink', url);
+        return;
+      }
+
+      // Alignment shortcuts: Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J (works on TextBox, Table cells, Heading, Paragraph, Callout, Image, Stamp)
+      if (['l', 'e', 'r', 'j'].includes(key) && !e.shiftKey && !e.altKey) {
+        const align = key === 'l' ? 'left' : key === 'e' ? 'center' : key === 'r' ? 'right' : 'justify';
+        if (activeTable && activeCell && activeCell.blockId === activeTable.id) {
+          e.preventDefault();
+          const cellAlign: 'left' | 'center' | 'right' = align === 'justify' ? 'left' : align;
+          const norm =
+            selectedRange && selectedRange.blockId === activeTable.id
+              ? normalizeCellRange(selectedRange)
+              : { rMin: activeCell.row, rMax: activeCell.row, cMin: activeCell.col, cMax: activeCell.col };
+          const nextRows = activeTable.rows.map((r, ri) =>
+            ri >= norm.rMin && ri <= norm.rMax
+              ? r.map((c, ci) =>
+                  ci >= norm.cMin && ci <= norm.cMax && !c.mergedInto ? { ...c, align: cellAlign } : c
+                )
+              : r
+          );
+          updateBlock({ ...activeTable, rows: nextRows });
+          return;
+        }
+        if (
+          activeBlock &&
+          (activeBlock.type === 'paragraph' ||
+            activeBlock.type === 'heading' ||
+            activeBlock.type === 'textbox')
+        ) {
+          e.preventDefault();
+          updateBlock({ ...activeBlock, align });
+          return;
+        }
+        if (activeBlock && (activeBlock.type === 'image' || activeBlock.type === 'stamp')) {
+          e.preventDefault();
+          const boxAlign: 'left' | 'center' | 'right' = align === 'justify' ? 'center' : align;
+          updateBlock({ ...activeBlock, align: boxAlign });
+          return;
+        }
+        return;
+      }
+
+      // Bullet list: Ctrl+Shift+L
+      if (e.shiftKey && key === 'l') {
+        if (activeBlock?.type === 'paragraph') {
+          e.preventDefault();
+          updateBlock({
+            ...activeBlock,
+            listType: activeBlock.listType === 'bullet' ? 'none' : 'bullet',
+          });
+        }
+        return;
+      }
+
+      // Heading shortcuts: Ctrl+Alt+1 / 2 / 3 / 0 and Ctrl+Shift+N
+      if (e.altKey && ['1', '2', '3', '0'].includes(key)) {
+        if (activeBlock && (activeBlock.type === 'paragraph' || activeBlock.type === 'heading')) {
+          e.preventDefault();
+          if (key === '0') {
+            updateBlock({
+              id: activeBlock.id,
+              type: 'paragraph',
+              html: activeBlock.html,
+              align: activeBlock.align,
+              listType: 'none',
+              indent: 0,
+            });
+          } else {
+            updateBlock({
+              id: activeBlock.id,
+              type: 'heading',
+              level: Number(key) as 1 | 2 | 3,
+              html: activeBlock.html,
+              align: activeBlock.align,
+            });
+          }
+        }
+        return;
+      }
+
+      if (e.shiftKey && key === 'n') {
+        if (activeBlock && (activeBlock.type === 'paragraph' || activeBlock.type === 'heading')) {
+          e.preventDefault();
+          updateBlock({
+            id: activeBlock.id,
+            type: 'paragraph',
+            html: activeBlock.html,
+            align: 'left',
+            listType: 'none',
+            indent: 0,
+          });
+        }
+        return;
+      }
+
+      // Line spacing: Ctrl+1, Ctrl+2, Ctrl+5
+      if (!e.altKey && !e.shiftKey && ['1', '2', '5'].includes(key)) {
+        if (activeBlock?.type === 'paragraph') {
+          e.preventDefault();
+          const lh = key === '1' ? 1.0 : key === '2' ? 2.0 : 1.5;
+          updateBlock({ ...activeBlock, lineHeight: lh });
+        }
+        return;
+      }
+
+      // Font size step: Ctrl+] / Ctrl+[ (Paragraph, Heading, TextBox, Table cells)
+      if (e.key === ']' || e.key === '[') {
+        if (activeTable && activeCell && activeCell.blockId === activeTable.id) {
+          e.preventDefault();
+          const norm =
+            selectedRange && selectedRange.blockId === activeTable.id
+              ? normalizeCellRange(selectedRange)
+              : { rMin: activeCell.row, rMax: activeCell.row, cMin: activeCell.col, cMax: activeCell.col };
+          const curFs = activeTable.rows[activeCell.row]?.[activeCell.col]?.fontSize ?? doc.defaults.baseFontSize;
+          const nextFs = e.key === ']' ? Math.min(48, curFs + 1) : Math.max(7, curFs - 1);
+          const nextRows = activeTable.rows.map((r, ri) =>
+            ri >= norm.rMin && ri <= norm.rMax
+              ? r.map((c, ci) =>
+                  ci >= norm.cMin && ci <= norm.cMax && !c.mergedInto ? { ...c, fontSize: nextFs } : c
+                )
+              : r
+          );
+          updateBlock({ ...activeTable, rows: nextRows });
+          return;
+        }
+        if (
+          activeBlock &&
+          (activeBlock.type === 'paragraph' ||
+            activeBlock.type === 'heading' ||
+            activeBlock.type === 'textbox')
+        ) {
+          e.preventDefault();
+          const curr = activeBlock.fontSize ?? doc.defaults.baseFontSize;
+          const next = e.key === ']' ? Math.min(48, curr + 1) : Math.max(7, curr - 1);
+          updateBlock({ ...activeBlock, fontSize: next });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeBlock,
+    activeBlockId,
+    activeCell,
+    activeTable,
+    blockClipboard,
+    copyBlock,
+    cutBlock,
+    deleteBlock,
+    doc,
+    handleRedo,
+    handleUndo,
+    insertBlockAfterActive,
+    pasteBlockRelative,
+    selectedRange,
+    updateBlock,
+  ]);
+
+  // Stats for bottom status bar
+  const stats = useMemo(() => {
+    let words = 0;
+    let tables = 0;
+    let checked = 0;
+    let crossed = 0;
+    for (const b of doc.blocks) {
+      if (b.type === 'paragraph' || b.type === 'heading' || b.type === 'callout') {
+        const txt = stripHtmlToText(b.html);
+        if (txt) words += txt.split(/\s+/).length;
+      } else if (b.type === 'table') {
+        tables += 1;
+        for (const row of b.rows) {
+          for (const cell of row) {
+            if (cell.kind === 'checkbox') {
+              if (cell.checkState === 'checked') checked++;
+              if (cell.checkState === 'crossed') crossed++;
+            } else if (cell.raw) {
+              words += cell.raw.split(/\s+/).length;
+            }
+          }
+        }
+      } else if (b.type === 'checklist') {
+        for (const it of b.items) {
+          if (it.state === 'checked') checked++;
+          if (it.state === 'crossed') crossed++;
+          words += it.text.split(/\s+/).filter(Boolean).length;
+        }
+      }
+    }
+    return { words, tables, checked, crossed };
+  }, [doc.blocks]);
+
+  const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as
+          | ReportDocument
+          | { format?: string; document?: ReportDocument };
+        const candidate =
+          'document' in parsed && parsed.document ? parsed.document : (parsed as ReportDocument);
+        if (candidate && Array.isArray(candidate.blocks)) {
+          commitDoc(() => candidate);
+          setActiveBlockId(null);
+          setActiveCell(null);
+        } else {
+          window.alert('Invalid .rfg or .rgen.json report file.');
+        }
+      } catch {
+        window.alert('Invalid .rfg or .rgen.json report file.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const activeWatermark: WatermarkConfig =
+    doc.pageSetup.watermark ?? DEFAULT_PAGE_SETUP.watermark!;
+
+  const updateWatermark = (nextWm: WatermarkConfig) => {
+    commitDoc((prev) => ({
+      ...prev,
+      pageSetup: { ...prev.pageSetup, watermark: nextWm },
+    }));
+  };
+
+  const menus: TopMenuDefinition[] = [
+    {
+      id: 'file',
+      label: 'File',
+      items: [
+        {
+          label: 'New Standard Report',
+          onClick: () => {
+            commitDoc(() => createStandardReportDocument());
+            setActiveBlockId(null);
+            setActiveCell(null);
+          },
+        },
+        {
+          label: 'New from Templates...',
+          onClick: () => setShowTemplates(true),
+        },
+        {
+          label: 'Classified Template Library (Tables & Reports)...',
+          onClick: () => setTemplateLibState({ open: true, mode: 'browse', table: null }),
+        },
+        {
+          label: 'Save Complete Report as Next-Version Template...',
+          onClick: () => setTemplateLibState({ open: true, mode: 'save-report', table: null }),
+        },
+        {
+          label: 'Open Report (.rfg / .json)...',
+          onClick: () => fileInputRef.current?.click(),
+        },
+        {
+          label: 'Upload & Convert Document / Offline OCR...',
+          onClick: () => setShowDocImport(true),
+        },
+        {
+          label: 'Batch Generate Reports (Excel / CSV)...',
+          onClick: () => setShowBatchGenerator(true),
+        },
+        {
+          label: 'Reset Only Variable Data (Keep Fixed & Formulas)',
+          onClick: () => commitDoc((prev) => resetDocumentVariableValues(prev)),
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Save ReportForge (.rfg)',
+          shortcut: 'Ctrl+S',
+          onClick: () => {
+            exportNativeRfg(doc);
+            setSaveBadge('Saved .rfg');
+          },
+        },
+        {
+          label: 'Save Raw JSON (.rgen.json)',
+          onClick: () => exportProjectJson(doc),
+        },
+        {
+          label: 'Export As',
+          submenu: [
+            { label: 'PDF / Print (1:1 Alignment)', shortcut: 'Ctrl+P', onClick: () => window.print() },
+            { label: 'Microsoft Word (.doc)', onClick: () => exportWordDocHtml(doc, pagesContainerRef.current) },
+            { label: 'Microsoft Excel Workbook (.xls)', onClick: () => exportExcelWorkbook(doc) },
+            { label: 'CSV Spreadsheet (.csv)', onClick: () => exportCsvTables(doc) },
+            { label: 'Standalone Web Report (.html)', onClick: () => exportStandaloneReportHtml(doc, pagesContainerRef.current) },
+            { label: 'Markdown Document (.md)', onClick: () => exportMarkdownReport(doc) },
+          ],
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Page Setup & Numbering',
+          onClick: () => {
+            setShowRibbon(true);
+            setActiveTab('page');
+          },
+        },
+        {
+          label: 'Watermark Settings...',
+          onClick: () => setShowWatermarkModal(true),
+        },
+        {
+          label: 'Print / Save PDF',
+          shortcut: 'Ctrl+P',
+          onClick: () => window.print(),
+        },
+      ],
+    },
+    {
+      id: 'edit',
+      label: 'Edit',
+      items: [
+        { label: 'Undo (Unlimited)', shortcut: 'Ctrl+Z', disabled: past.length === 0, onClick: handleUndo },
+        { label: 'Redo (Unlimited)', shortcut: 'Ctrl+Y', disabled: future.length === 0, onClick: handleRedo },
+        { divider: true, label: '' },
+        {
+          label: 'Copy Active Block',
+          shortcut: 'Ctrl+Alt+C',
+          disabled: !activeBlockId,
+          onClick: () => activeBlockId && copyBlock(activeBlockId),
+        },
+        {
+          label: 'Cut Active Block',
+          shortcut: 'Ctrl+Alt+X',
+          disabled: !activeBlockId || doc.blocks.length <= 1,
+          onClick: () => activeBlockId && cutBlock(activeBlockId),
+        },
+        {
+          label: 'Paste Block Here',
+          shortcut: 'Ctrl+Alt+V',
+          disabled: !blockClipboard,
+          onClick: () => pasteBlockRelative(activeBlockId, 'after'),
+        },
+        {
+          label: 'Delete Active Block',
+          shortcut: 'Delete',
+          disabled: !activeBlockId || doc.blocks.length <= 1,
+          onClick: () => activeBlockId && deleteBlock(activeBlockId),
+        },
+        { divider: true, label: '' },
+        { label: 'Find & Replace...', shortcut: 'Ctrl+F', onClick: () => setShowFindReplace(true) },
+        { divider: true, label: '' },
+        { label: 'Bold', shortcut: 'Ctrl+B', onClick: () => applyInlineCommand('bold') },
+        { label: 'Italic', shortcut: 'Ctrl+I', onClick: () => applyInlineCommand('italic') },
+        { label: 'Underline', shortcut: 'Ctrl+U', onClick: () => applyInlineCommand('underline') },
+        { label: 'Clear Inline Formatting', onClick: clearInlineFormatting },
+      ],
+    },
+    {
+      id: 'page',
+      label: 'Page',
+      items: [
+        {
+          label: 'Insert Page Break',
+          shortcut: 'Ctrl+Enter',
+          onClick: () => insertBlockAfterActive({ id: nextId('pb'), type: 'pagebreak' }),
+        },
+        {
+          label: 'Insert Blank Page',
+          onClick: () => {
+            const pbId = nextId('pb');
+            const pId = nextId('p');
+            commitDoc((prev) => {
+              const idx = activeBlockId ? prev.blocks.findIndex((b) => b.id === activeBlockId) : prev.blocks.length - 1;
+              const copy = [...prev.blocks];
+              copy.splice(
+                idx >= 0 ? idx + 1 : copy.length,
+                0,
+                { id: pbId, type: 'pagebreak' },
+                { id: pId, type: 'paragraph', html: '', align: 'left', listType: 'none', indent: 0 }
+              );
+              return { ...prev, blocks: copy };
+            });
+            setActiveBlockId(pId);
+          },
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Move Active Block to Previous Page',
+          disabled: !activeBlockId,
+          onClick: () => {
+            if (!activeBlockId) return;
+            const cur = pages.find((p) => p.slices.some((s) => s.blockId === activeBlockId));
+            if (cur && cur.physicalPage > 1) {
+              moveBlockToPhysicalPage(activeBlockId, cur.physicalPage - 1);
+            }
+          },
+        },
+        {
+          label: 'Move Active Block to Next Page',
+          disabled: !activeBlockId,
+          onClick: () => {
+            if (!activeBlockId) return;
+            const cur = pages.find((p) => p.slices.some((s) => s.blockId === activeBlockId));
+            if (cur) {
+              if (cur.physicalPage < pages.length) {
+                moveBlockToPhysicalPage(activeBlockId, cur.physicalPage + 1);
+              } else {
+                // Insert a page break right before the active block so it moves onto a new next page
+                commitDoc((prev) => {
+                  const idx = prev.blocks.findIndex((b) => b.id === activeBlockId);
+                  if (idx < 0) return prev;
+                  const copy = [...prev.blocks];
+                  copy.splice(idx, 0, { id: nextId('pb'), type: 'pagebreak' });
+                  return { ...prev, blocks: copy };
+                });
+              }
+            }
+          },
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Page Size',
+          submenu: (['A4', 'Letter', 'Legal', 'A5'] as const).map((sz) => ({
+            label: sz,
+            checked: doc.pageSetup.size === sz,
+            onClick: () => commitDoc((p) => ({ ...p, pageSetup: { ...p.pageSetup, size: sz } })),
+          })),
+        },
+        {
+          label: 'Orientation',
+          submenu: [
+            {
+              label: 'Portrait',
+              checked: doc.pageSetup.orientation === 'portrait',
+              onClick: () => commitDoc((p) => ({ ...p, pageSetup: { ...p.pageSetup, orientation: 'portrait' } })),
+            },
+            {
+              label: 'Landscape',
+              checked: doc.pageSetup.orientation === 'landscape',
+              onClick: () => commitDoc((p) => ({ ...p, pageSetup: { ...p.pageSetup, orientation: 'landscape' } })),
+            },
+          ],
+        },
+        {
+          label: 'Margins Presets',
+          submenu: [
+            {
+              label: 'Standard (18mm)',
+              onClick: () =>
+                commitDoc((p) => ({
+                  ...p,
+                  pageSetup: { ...p.pageSetup, margins: { top: 18, right: 18, bottom: 18, left: 18 } },
+                })),
+            },
+            {
+              label: 'Narrow (12mm)',
+              onClick: () =>
+                commitDoc((p) => ({
+                  ...p,
+                  pageSetup: { ...p.pageSetup, margins: { top: 12, right: 12, bottom: 12, left: 12 } },
+                })),
+            },
+            {
+              label: 'Wide (25mm)',
+              onClick: () =>
+                commitDoc((p) => ({
+                  ...p,
+                  pageSetup: { ...p.pageSetup, margins: { top: 25, right: 25, bottom: 25, left: 25 } },
+                })),
+            },
+          ],
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Page Numbering & Header/Footer Range...',
+          onClick: () => {
+            setShowRibbon(true);
+            setActiveTab('page');
+          },
+        },
+        {
+          label: 'Reset Header / Footer / Page # Offsets',
+          onClick: () =>
+            commitDoc((prev) => ({
+              ...prev,
+              pageSetup: {
+                ...prev.pageSetup,
+                headerFooter: {
+                  ...prev.pageSetup.headerFooter,
+                  headerBoxPos: null,
+                  footerBoxPos: null,
+                },
+                pageNumbers: {
+                  ...prev.pageSetup.pageNumbers,
+                  pageNumberBoxPos: null,
+                },
+              },
+            })),
+        },
+        { label: 'Watermark Settings...', onClick: () => setShowWatermarkModal(true) },
+        {
+          label: 'Show Page Margin Guides',
+          checked: showMarginGuides,
+          onClick: () => setShowMarginGuides((g) => !g),
+        },
+      ],
+    },
+    {
+      id: 'view',
+      label: 'View',
+      items: [
+        { label: 'Dark Mode', checked: darkMode, onClick: () => setDarkMode((d) => !d) },
+        { label: 'Automatic Index Sidebar', checked: showSidebar, onClick: () => setShowSidebar((s) => !s) },
+        { label: 'Show Ribbon Toolbar', checked: showRibbon, onClick: () => setShowRibbon((r) => !r) },
+        { label: 'Page Margin Guides', checked: showMarginGuides, onClick: () => setShowMarginGuides((g) => !g) },
+        { label: 'Highlight Fixed / Formula / Variable Cells', checked: highlightFixedVar, onClick: () => setHighlightFixedVar((h) => !h) },
+        { divider: true, label: '' },
+        { label: 'Zoom In', onClick: () => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(2)))) },
+        { label: 'Zoom Out', onClick: () => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(2)))) },
+        { label: 'Reset Zoom (100%)', onClick: () => setZoom(1) },
+      ],
+    },
+    {
+      id: 'insert',
+      label: 'Insert',
+      items: [
+        {
+          label: 'Paragraph',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('p'),
+              type: 'paragraph',
+              html: '',
+              align: 'left',
+              listType: 'none',
+              indent: 0,
+            }),
+        },
+        {
+          label: 'Heading 1',
+          shortcut: 'Ctrl+Alt+1',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('h'),
+              type: 'heading',
+              level: 1,
+              html: 'New Section Heading',
+              align: 'left',
+            }),
+        },
+        {
+          label: 'Heading 2',
+          shortcut: 'Ctrl+Alt+2',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('h'),
+              type: 'heading',
+              level: 2,
+              html: 'Subsection Heading',
+              align: 'left',
+            }),
+        },
+        { divider: true, label: '' },
+        { label: 'Resizable Text Box', onClick: () => insertBlockAfterActive(createTextBoxBlock()) },
+        { label: 'Official Stamp / Seal', onClick: () => insertBlockAfterActive(createStampBlock('VERIFIED')) },
+        { label: 'Document Revision Control Table', onClick: () => insertBlockAfterActive(createRevisionBlock()) },
+        { label: 'Saved Table / Template Library...', onClick: () => setTemplateLibState({ open: true, mode: 'browse', table: null }) },
+        { label: 'Standard 4×4 Table', onClick: () => insertBlockAfterActive(createTableBlock(4, 4)) },
+        {
+          label: 'QA Checkbox Table (✓/✗)',
+          onClick: () =>
+            insertBlockAfterActive(
+              createTableBlock(5, 4, {
+                caption: 'Verification Checklist Table',
+                headers: ['Item', 'Specification', 'Status (✓/✗)', 'Remarks'],
+                checkboxCols: [2],
+              })
+            ),
+        },
+        {
+          label: 'Checklist Block (✓/✗)',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('chk'),
+              type: 'checklist',
+              title: 'Verification Checklist',
+              items: [
+                { id: nextId('ci'), state: 'checked', text: 'Passed item' },
+                { id: nextId('ci'), state: 'unchecked', text: 'Pending item' },
+              ],
+            }),
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Automatic Index (TOC)',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('toc'),
+              type: 'toc',
+              title: 'Table of Contents (Automatic Index)',
+              maxLevel: 3,
+              showPageNumbers: true,
+              dotLeader: true,
+            }),
+        },
+        {
+          label: 'Watermark (Text / Image)...',
+          onClick: () => setShowWatermarkModal(true),
+        },
+        {
+          label: 'Upload Document / Image (OCR)...',
+          onClick: () => setShowDocImport(true),
+        },
+        {
+          label: 'Manual Page Break',
+          shortcut: 'Ctrl+Enter',
+          onClick: () => insertBlockAfterActive({ id: nextId('pb'), type: 'pagebreak' }),
+        },
+      ],
+    },
+    {
+      id: 'table',
+      label: 'Table',
+      items: [
+        {
+          label: 'Insert Row First (Top)',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableRowAtExactFirst(activeTable)),
+        },
+        {
+          label: 'Insert Row Above',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableRow(activeTable, 'above', activeCell?.row ?? 1)),
+        },
+        {
+          label: 'Insert Row Below',
+          disabled: !activeTable,
+          onClick: () =>
+            activeTable &&
+            updateBlock(insertTableRow(activeTable, 'below', activeCell?.row ?? activeTable.rows.length - 1)),
+        },
+        {
+          label: 'Insert Row Last (Bottom)',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableRow(activeTable, 'last', 0)),
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Insert Column First',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableColumn(activeTable, 'first', 0)),
+        },
+        {
+          label: 'Insert Column Left',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableColumn(activeTable, 'left', activeCell?.col ?? 0)),
+        },
+        {
+          label: 'Insert Column Right',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableColumn(activeTable, 'right', activeCell?.col ?? 0)),
+        },
+        {
+          label: 'Insert Column Last',
+          disabled: !activeTable,
+          onClick: () => activeTable && updateBlock(insertTableColumn(activeTable, 'last', 0)),
+        },
+        {
+          label: 'Insert Checkbox Column (✓/✗)',
+          disabled: !activeTable,
+          onClick: () =>
+            activeTable && updateBlock(insertTableColumn(activeTable, 'right', activeCell?.col ?? 0, 'checkbox')),
+        },
+        { divider: true, label: '' },
+        {
+          label: 'AutoSum (Σ) Selected Cell',
+          disabled: !activeTable || !activeCell,
+          onClick: () => {
+            if (!activeTable || !activeCell) return;
+            const autoRange = detectAutoRange(activeTable.rows, activeCell.row, activeCell.col);
+            const raw = autoRange ? `=SUM(${autoRange})` : '=SUM(';
+            const nextRows = activeTable.rows.map((r, ri) =>
+              ri === activeCell.row
+                ? r.map((c, ci) => (ci === activeCell.col ? { ...c, kind: 'text' as const, raw } : c))
+                : r
+            );
+            updateBlock({ ...activeTable, rows: nextRows });
+            setFormulaDraft(raw);
+          },
+        },
+        {
+          label: 'Merge Drag-Selected Cells',
+          disabled:
+            !activeTable ||
+            !selectedRange ||
+            selectedRange.blockId !== activeTable.id ||
+            (selectedRange.startRow === selectedRange.endRow && selectedRange.startCol === selectedRange.endCol),
+          onClick: () =>
+            activeTable &&
+            selectedRange &&
+            selectedRange.blockId === activeTable.id &&
+            updateBlock(mergeTableCells(activeTable, selectedRange)),
+        },
+        {
+          label: 'Split / Unmerge Selected Cell',
+          disabled: !activeTable || !activeCell,
+          onClick: () =>
+            activeTable &&
+            activeCell &&
+            updateBlock(splitTableCell(activeTable, activeCell.row, activeCell.col)),
+        },
+        {
+          label: 'Toggle Text Wrap in Selected Cell(s)',
+          disabled: !activeTable || !activeCell,
+          onClick: () => {
+            if (!activeTable || !activeCell) return;
+            const norm =
+              selectedRange && selectedRange.blockId === activeTable.id
+                ? normalizeCellRange(selectedRange)
+                : { rMin: activeCell.row, rMax: activeCell.row, cMin: activeCell.col, cMax: activeCell.col };
+            const cur = activeTable.rows[activeCell.row]?.[activeCell.col]?.wrapText !== false;
+            const nextRows = activeTable.rows.map((r, ri) =>
+              ri >= norm.rMin && ri <= norm.rMax
+                ? r.map((c, ci) => (ci >= norm.cMin && ci <= norm.cMax ? { ...c, wrapText: !cur } : c))
+                : r
+            );
+            updateBlock({ ...activeTable, rows: nextRows });
+          },
+        },
+        {
+          label: 'Save Active Table to Template Library...',
+          disabled: !activeTable,
+          onClick: () => activeTable && setTemplateLibState({ open: true, mode: 'save-table', table: activeTable }),
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Delete Selected Row',
+          disabled: !activeTable || activeTable.rows.length <= 1,
+          onClick: () =>
+            activeTable && updateBlock(deleteTableRow(activeTable, activeCell?.row ?? activeTable.rows.length - 1)),
+        },
+        {
+          label: 'Delete Selected Column',
+          disabled: !activeTable || (activeTable.rows[0]?.length ?? 0) <= 1,
+          onClick: () =>
+            activeTable &&
+            updateBlock(deleteTableColumn(activeTable, activeCell?.col ?? (activeTable.rows[0]?.length ?? 1) - 1)),
+        },
+      ],
+    },
+    {
+      id: 'window',
+      label: 'Window',
+      items: [
+        { label: 'Focus Mode (Hide Ribbon & Sidebar)', checked: !showRibbon && !showSidebar, onClick: () => {
+          const enterFocus = showRibbon || showSidebar;
+          setShowRibbon(!enterFocus);
+          setShowSidebar(!enterFocus);
+        } },
+        { label: 'Reset Workspace Layout', onClick: () => { setShowRibbon(true); setShowSidebar(true); setZoom(1); } },
+        { divider: true, label: '' },
+        { label: 'Jump to Page 1', onClick: () => jumpToPage(1) },
+        { label: 'Jump to Last Page', onClick: () => jumpToPage(pages.length) },
+      ],
+    },
+    {
+      id: 'help',
+      label: 'Help',
+      items: [
+        { label: 'MS Office & Universal Shortcuts', onClick: () => setShowShortcuts(true) },
+        { label: 'Excel Formula Reference Guide', onClick: () => setShowFormulaHelp(true) },
+        { divider: true, label: '' },
+        { label: 'About ReportForge Studio', onClick: () => setShowAbout(true) },
+      ],
+    },
+  ];
+
+  const handleInsertFormulaRefFromCanvas = (refStr: string): boolean => {
+    if (!isFormulaFocused || !activeTable || !activeCell) return false;
+    const next = `${formulaDraft}${refStr}`;
+    setFormulaDraft(next);
+    const nextRows = activeTable.rows.map((row, ri) =>
+      ri === activeCell.row
+        ? row.map((cell, ci) => (ci === activeCell.col ? { ...cell, raw: next } : cell))
+        : row
+    );
+    updateBlock({ ...activeTable, rows: nextRows });
+    return true;
+  };
+
+  const pageNumRangeText = doc.pageSetup.pageNumbers.enabled
+    ? `Pg ${doc.pageSetup.pageNumbers.startFromPage} → ${
+        doc.pageSetup.pageNumbers.endAtPage ? `Pg ${doc.pageSetup.pageNumbers.endAtPage}` : `End (${pages.length})`
+      }`
+    : 'Page # Off';
+
+  const selectedCellRaw =
+    activeTable && activeCell && activeCell.blockId === activeTable.id
+      ? activeTable.rows[activeCell.row]?.[activeCell.col]?.raw ?? ''
+      : '';
+
+  return (
+    <div className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
+      {/* Dynamic Print @page CSS matching exact selected page size & orientation */}
+      <style>
+        {`@media print { @page { size: ${pageDimsMm.widthMm}mm ${pageDimsMm.heightMm}mm; margin: 0; } }`}
+      </style>
+
+      {/* Top Application Bar */}
+      <header className="top-bar no-print">
+        <div className="top-bar-left">
+          <div className="brand-badge">
+            <img src={logoSvg} alt="ReportForge Logo" style={{ width: 22, height: 22, borderRadius: 5 }} />
+            <span>ReportForge</span>
+          </div>
+          <input
+            type="text"
+            className="doc-title-input"
+            value={doc.title}
+            onChange={(e) => commitDoc((prev) => ({ ...prev, title: e.target.value }))}
+            title="Report Title"
+          />
+          <span className="save-pill">{saveBadge}</span>
+        </div>
+
+        <div className="top-bar-actions">
+          <button type="button" className="top-btn" onClick={handleUndo} disabled={past.length === 0} title="Undo (Ctrl+Z)">
+            <Undo2 size={14} />
+          </button>
+          <button type="button" className="top-btn" onClick={handleRedo} disabled={future.length === 0} title="Redo (Ctrl+Y)">
+            <Redo2 size={14} />
+          </button>
+          <button type="button" className="top-btn" onClick={() => setShowTemplates(true)} title="Standard Report Starters">
+            <LayoutTemplate size={14} /> Templates
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => setTemplateLibState({ open: true, mode: 'browse', table: null })}
+            title="Classified Shared Library: Search & Insert Saved Tables or Full Report Versions"
+          >
+            <BookMarked size={14} /> Library
+          </button>
+          <button type="button" className="top-btn" onClick={() => setShowFindReplace(true)} title="Find & Replace (Ctrl+F)">
+            <Search size={14} /> Find
+          </button>
+          <button type="button" className="top-btn" onClick={() => fileInputRef.current?.click()} title="Open .rfg or .rgen.json">
+            <FolderOpen size={14} /> Open
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => setShowDocImport(true)}
+            title="Upload PDF, Word (.docx), Excel (.xlsx), or Scanned Image (OCR) to convert to editable report"
+          >
+            <ScanText size={14} /> Upload / OCR
+          </button>
+          <input ref={fileInputRef} type="file" accept=".rfg,.json,.rgen.json" hidden onChange={handleImportJson} />
+          <button type="button" className="top-btn" onClick={() => exportNativeRfg(doc)} title="Save Native ReportForge File (.rfg) (Ctrl+S)">
+            <FileCode2 size={14} /> Save .RFG
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => exportExcelWorkbook(doc)}
+            title="Export Tables to Microsoft Excel (.xls)"
+          >
+            <Download size={14} /> Excel
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => exportWordDocHtml(doc, pagesContainerRef.current)}
+            title="Export Word-compatible .doc"
+          >
+            <Download size={14} /> Word
+          </button>
+          <button type="button" className="top-btn primary" onClick={() => window.print()} title="Print / Save PDF (Ctrl+P)">
+            <Printer size={14} /> Print / PDF
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => setDarkMode((d) => !d)}
+            title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          >
+            {darkMode ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+          <button type="button" className="top-btn" onClick={() => setShowShortcuts(true)} title="MS Office & Universal Shortcuts">
+            <HelpCircle size={14} />
+          </button>
+        </div>
+      </header>
+
+      {/* Classic Office Menu Bar (File, Edit, View, Insert, Table, Window, Help) */}
+      <MenuBar menus={menus} />
+
+      {/* MS-Office Style Ribbon */}
+      {showRibbon && (
+        <RibbonToolbar
+          activeTab={activeTab}
+          onChangeTab={setActiveTab}
+          doc={doc}
+          onChangeDoc={commitDoc}
+          activeBlock={activeBlock}
+          activeCell={activeCell}
+          selectedRange={selectedRange}
+          onInsertBlock={insertBlockAfterActive}
+          onUpdateActiveBlock={updateBlock}
+          onResetStandardDefaults={() =>
+            commitDoc((prev) => ({
+              ...prev,
+              defaults: { ...DEFAULT_REPORT_SETTINGS },
+            }))
+          }
+          showMarginGuides={showMarginGuides}
+          onToggleMarginGuides={() => setShowMarginGuides((g) => !g)}
+          onOpenWatermark={() => setShowWatermarkModal(true)}
+          onOpenDocImport={() => setShowDocImport(true)}
+          onOpenBatchGenerator={() => setShowBatchGenerator(true)}
+          onResetVariableData={() => commitDoc((prev) => resetDocumentVariableValues(prev))}
+          highlightFixedVar={highlightFixedVar}
+          onToggleHighlightFixedVar={() => setHighlightFixedVar((h) => !h)}
+          onOpenTemplateLibrary={(mode = 'browse') =>
+            setTemplateLibState({
+              open: true,
+              mode,
+              table: mode === 'save-table' ? activeTable : null,
+            })
+          }
+          onSaveTableTemplate={(tbl) => setTemplateLibState({ open: true, mode: 'save-table', table: tbl })}
+          onSelectCell={(sel) => {
+            setActiveCell(sel);
+            const tbl = doc.blocks.find((b) => b.id === sel.blockId) as TableBlock | undefined;
+            const c = tbl?.rows[sel.row]?.[sel.col];
+            if (c) setFormulaDraft(c.raw);
+          }}
+          swapPendingCell={swapPendingCell}
+          onSetSwapPendingCell={setSwapPendingCell}
+          onInsertFormulaSnippet={(fnPrefix) => {
+            if (!activeTable || !activeCell) return;
+            const autoRange = detectAutoRange(activeTable.rows, activeCell.row, activeCell.col);
+            const fnName = fnPrefix.replace(/^=/, '').replace(/\($/, '');
+            const canAuto = autoRange && ['SUM', 'AVERAGE', 'COUNT', 'MIN', 'MAX'].includes(fnName);
+            const nextRaw = canAuto ? `${fnPrefix}${autoRange})` : `${fnPrefix})`;
+            const nextRows = activeTable.rows.map((r, ri) =>
+              ri === activeCell.row
+                ? r.map((c, ci) => (ci === activeCell.col ? { ...c, kind: 'text' as const, raw: nextRaw } : c))
+                : r
+            );
+            updateBlock({ ...activeTable, rows: nextRows });
+            setFormulaDraft(nextRaw);
+            setIsFormulaFocused(true);
+          }}
+        />
+      )}
+
+      {/* Excel-style Formula Bar (always keeps height stable so drag-selecting first cell never jumps!) */}
+      {activeTable && activeCell && activeCell.blockId === activeTable.id ? (
+        <FormulaBar
+          table={activeTable}
+          selection={activeCell}
+          selectedRange={selectedRange}
+          formulaDraft={isFormulaFocused ? formulaDraft : selectedCellRaw}
+          isFormulaFocused={isFormulaFocused}
+          onFocusFormula={(focused) => {
+            if (focused) setFormulaDraft(selectedCellRaw);
+            setIsFormulaFocused(focused);
+          }}
+          onChangeFormulaDraft={(val) => setFormulaDraft(val)}
+          onCommitFormula={(val) => {
+            const nextRows = activeTable.rows.map((r, ri) =>
+              ri === activeCell.row
+                ? r.map((c, ci) => (ci === activeCell.col ? { ...c, raw: val } : c))
+                : r
+            );
+            updateBlock({ ...activeTable, rows: nextRows });
+          }}
+          onUpdateCellMode={(kind, checkState?: CheckState) => {
+            const norm =
+              selectedRange && selectedRange.blockId === activeTable.id
+                ? normalizeCellRange(selectedRange)
+                : { rMin: activeCell.row, rMax: activeCell.row, cMin: activeCell.col, cMax: activeCell.col };
+            const nextRows = activeTable.rows.map((r, ri) =>
+              ri >= norm.rMin && ri <= norm.rMax
+                ? r.map((c, ci) =>
+                    ci >= norm.cMin && ci <= norm.cMax
+                      ? {
+                          ...c,
+                          kind,
+                          align: kind === 'checkbox' ? 'center' : c.align,
+                          checkState: checkState ?? c.checkState,
+                        }
+                      : c
+                  )
+                : r
+            );
+            updateBlock({ ...activeTable, rows: nextRows });
+          }}
+        />
+      ) : (
+        <div className="formula-bar no-print" style={{ minHeight: 39, color: '#64748b', fontSize: 12 }}>
+          <span className="cell-ref-badge" style={{ opacity: 0.55 }}>—</span>
+          <span className="fx-badge" style={{ opacity: 0.55 }}>fx</span>
+          <span>Click or drag-select table cells to edit Excel formulas, bulk-format ranges, or toggle ✓/✗ checkboxes.</span>
+        </div>
+      )}
+
+      {/* Main Workspace */}
+      <div className="workspace-body">
+        {/* Left Outline & Page Navigator */}
+        {showSidebar ? (
+          <aside className="outline-sidebar no-print">
+            <div className="sidebar-header">
+              <span>Automatic Index</span>
+              <button type="button" className="tool-btn" onClick={() => setShowSidebar(false)} title="Collapse Sidebar">
+                <PanelLeftClose size={14} />
+              </button>
+            </div>
+            <div className="sidebar-scroll">
+              {tocEntries.length === 0 ? (
+                <div style={{ fontSize: 12, color: '#64748b', padding: 8 }}>
+                  No headings yet. Add Heading 1/2/3 to build the automatic index.
+                </div>
+              ) : (
+                tocEntries.map((entry) => (
+                  <button
+                    key={entry.blockId}
+                    type="button"
+                    className={`outline-item lvl-${entry.level}`}
+                    onClick={() => jumpToBlock(entry.blockId)}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {entry.numberLabel ? `${entry.numberLabel} ` : ''}
+                      {entry.text}
+                    </span>
+                    <span className="outline-page-pill">{entry.displayPage}</span>
+                  </button>
+                ))
+              )}
+            </div>
+
+            <div className="sidebar-pages-section">
+              <div style={{ fontSize: 11, fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>
+                Pages ({pages.length}) · {doc.pageSetup.size}
+              </div>
+              <div className="page-chip-grid">
+                {pages.map((p) => {
+                  const num = computePageNumberLabel(
+                    p.physicalPage,
+                    pages.length,
+                    doc.pageSetup.pageNumbers
+                  );
+                  return (
+                    <button
+                      key={p.physicalPage}
+                      type="button"
+                      className="page-chip"
+                      onClick={() => jumpToPage(p.physicalPage)}
+                      title={`Physical Page ${p.physicalPage}${num ? ` (${num})` : ' (Unnumbered)'}`}
+                    >
+                      P{p.physicalPage}
+                      {num ? ` · ${num}` : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </aside>
+        ) : (
+          <div className="no-print" style={{ padding: 6, background: '#f8fafc', borderRight: '1px solid #cbd5e1' }}>
+            <button type="button" className="tool-btn" onClick={() => setShowSidebar(true)} title="Show Outline Sidebar">
+              <PanelLeftOpen size={15} />
+            </button>
+          </div>
+        )}
+
+        {/* Paginated Report Canvas (supports direct Ctrl+V screenshot/image paste!) */}
+        <main
+          className={`canvas-scroll ${showMarginGuides ? 'margin-guides' : ''}`}
+          onPaste={(e) => {
+            const target = e.target as HTMLElement;
+            if (
+              target instanceof HTMLInputElement ||
+              target instanceof HTMLTextAreaElement ||
+              target.isContentEditable ||
+              target.closest('.report-table')
+            ) {
+              return;
+            }
+            const items = Array.from(e.clipboardData?.items ?? []);
+            const imgItem = items.find((it) => it.type.startsWith('image/'));
+            if (!imgItem) return;
+            const file = imgItem.getAsFile();
+            if (!file) return;
+            e.preventDefault();
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result === 'string') {
+                insertBlockAfterActive({
+                  id: nextId('img'),
+                  type: 'image',
+                  src: reader.result,
+                  alt: 'Pasted Figure',
+                  caption: 'Pasted Screenshot / Figure',
+                  widthPercent: 75,
+                  align: 'center',
+                });
+              }
+            };
+            reader.readAsDataURL(file);
+          }}
+        >
+          <div
+            ref={pagesContainerRef}
+            className="page-zoom-wrapper"
+            style={{ transform: zoom !== 1 ? `scale(${zoom})` : undefined }}
+          >
+            {pages.map((page) => {
+              const totalPages = pages.length;
+              const pageNumLabel = computePageNumberLabel(
+                page.physicalPage,
+                totalPages,
+                doc.pageSetup.pageNumbers
+              );
+              const hf = doc.pageSetup.headerFooter;
+              const pnPos = doc.pageSetup.pageNumbers.position;
+              const showHeaderText = shouldRenderHeaderFooterBand(page.physicalPage, hf, 'header');
+              const showFooterText = shouldRenderHeaderFooterBand(page.physicalPage, hf, 'footer');
+
+              const startHFDrag = (e: React.MouseEvent, band: 'header' | 'footer') => {
+                if ((band === 'header' && !hf.headerFreeMove) || (band === 'footer' && !hf.footerFreeMove)) return;
+                e.preventDefault();
+                const startX = e.clientX;
+                const startY = e.clientY;
+                const curPos = (band === 'header' ? hf.headerBoxPos : hf.footerBoxPos) ?? { x: 0, y: 0 };
+                const onMove = (me: MouseEvent) => {
+                  const nx = Math.round(curPos.x + (me.clientX - startX) / zoom);
+                  const ny = Math.round(curPos.y + (me.clientY - startY) / zoom);
+                  commitDoc((prev) => ({
+                    ...prev,
+                    pageSetup: {
+                      ...prev.pageSetup,
+                      headerFooter: {
+                        ...prev.pageSetup.headerFooter,
+                        [band === 'header' ? 'headerBoxPos' : 'footerBoxPos']: { x: nx, y: ny },
+                      },
+                    },
+                  }));
+                };
+                const onUp = () => {
+                  window.removeEventListener('mousemove', onMove);
+                  window.removeEventListener('mouseup', onUp);
+                };
+                window.addEventListener('mousemove', onMove);
+                window.addEventListener('mouseup', onUp);
+              };
+
+              const startPageNumDrag = (e: React.MouseEvent) => {
+                if (!doc.pageSetup.pageNumbers.pageNumberFreeMove) return;
+                e.preventDefault();
+                const startX = e.clientX;
+                const startY = e.clientY;
+                const curPos = doc.pageSetup.pageNumbers.pageNumberBoxPos ?? { x: 0, y: 0 };
+                const onMove = (me: MouseEvent) => {
+                  const nx = Math.round(curPos.x + (me.clientX - startX) / zoom);
+                  const ny = Math.round(curPos.y + (me.clientY - startY) / zoom);
+                  commitDoc((prev) => ({
+                    ...prev,
+                    pageSetup: {
+                      ...prev.pageSetup,
+                      pageNumbers: {
+                        ...prev.pageSetup.pageNumbers,
+                        pageNumberBoxPos: { x: nx, y: ny },
+                      },
+                    },
+                  }));
+                };
+                const onUp = () => {
+                  window.removeEventListener('mousemove', onMove);
+                  window.removeEventListener('mouseup', onUp);
+                };
+                window.addEventListener('mousemove', onMove);
+                window.addEventListener('mouseup', onUp);
+              };
+
+              const showWatermarkOnPage =
+                activeWatermark.enabled &&
+                (activeWatermark.applyScope === 'all' ||
+                  (activeWatermark.applyScope === 'skip-first' && page.physicalPage > 1) ||
+                  (activeWatermark.applyScope === 'range' &&
+                    page.physicalPage >= activeWatermark.startPage &&
+                    (activeWatermark.endPage === null || page.physicalPage <= activeWatermark.endPage)));
+
+              return (
+                <section
+                  key={page.physicalPage}
+                  data-physical-page={page.physicalPage}
+                  className="report-page"
+                  style={{
+                    width: `${pageDimsMm.widthMm}mm`,
+                    height: `${pageDimsMm.heightMm}mm`,
+                    padding: `${doc.pageSetup.margins.top}mm ${doc.pageSetup.margins.right}mm ${doc.pageSetup.margins.bottom}mm ${doc.pageSetup.margins.left}mm`,
+                    fontFamily: doc.defaults.fontFamily,
+                    color: doc.defaults.textColor,
+                  }}
+                  onDragOver={(e) => {
+                    if (draggingBlockId) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!draggingBlockId) return;
+                    e.preventDefault();
+                    moveBlockToPhysicalPage(draggingBlockId, page.physicalPage, e.clientY);
+                    setDraggingBlockId(null);
+                    setDragOver(null);
+                  }}
+                >
+                  {showWatermarkOnPage && (
+                    <div className="page-watermark-layer" aria-hidden="true">
+                      {activeWatermark.kind === 'image' && activeWatermark.imageUrl ? (
+                        <img
+                          src={activeWatermark.imageUrl}
+                          alt=""
+                          style={{
+                            width: `${activeWatermark.imageScale}%`,
+                            maxWidth: '90%',
+                            maxHeight: '85%',
+                            objectFit: 'contain',
+                            opacity: activeWatermark.opacity,
+                            transform: `rotate(${activeWatermark.rotation}deg)`,
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            fontSize: `${activeWatermark.fontSize}pt`,
+                            fontWeight: 800,
+                            letterSpacing: '0.08em',
+                            color: activeWatermark.color,
+                            opacity: activeWatermark.opacity,
+                            transform: `rotate(${activeWatermark.rotation}deg)`,
+                            whiteSpace: 'nowrap',
+                            userSelect: 'none',
+                          }}
+                        >
+                          {activeWatermark.text}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Independent Page Number Band (never shifts when Header/Footer moves!) */}
+                  {pageNumLabel !== null && (
+                    <div
+                      className={`independent-pagenum-band pos-${pnPos} ${
+                        doc.pageSetup.pageNumbers.pageNumberFreeMove ? 'pn-free-movable' : ''
+                      }`}
+                      style={{
+                        top: pnPos.startsWith('header-')
+                          ? `${Math.max(4, doc.pageSetup.margins.top - 9)}mm`
+                          : undefined,
+                        bottom: pnPos.startsWith('footer-')
+                          ? `${Math.max(4, doc.pageSetup.margins.bottom - 9)}mm`
+                          : undefined,
+                        left: `${doc.pageSetup.margins.left}mm`,
+                        right: `${doc.pageSetup.margins.right}mm`,
+                        fontSize: `${hf.fontSize}pt`,
+                        color: hf.color,
+                        transform:
+                          doc.pageSetup.pageNumbers.pageNumberFreeMove && doc.pageSetup.pageNumbers.pageNumberBoxPos
+                            ? `translate(${doc.pageSetup.pageNumbers.pageNumberBoxPos.x}px, ${doc.pageSetup.pageNumbers.pageNumberBoxPos.y}px)`
+                            : undefined,
+                      }}
+                    >
+                      <span className="pn-inner-box">
+                        {doc.pageSetup.pageNumbers.pageNumberFreeMove && (
+                          <button
+                            type="button"
+                            className="pn-drag-handle no-print"
+                            title="Drag to move Page Number independently"
+                            onMouseDown={startPageNumDrag}
+                          >
+                            ✥ Pg #
+                          </button>
+                        )}
+                        <span className="pn-text-pill">{pageNumLabel}</span>
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="report-page-badge no-print">
+                    Physical Page {page.physicalPage} of {totalPages}
+                    {pageNumLabel ? ` (${pageNumLabel})` : ' (No Page #)'}
+                  </div>
+
+                  {/* Header Band (Inline Editable + Page Range + Optional Free-Move Drag, Independent of Page Number) */}
+                  {(hf.headerEnabled || pnPos.startsWith('header-')) && (
+                    <div
+                      className={`page-header-band ${hf.headerFreeMove ? 'hf-free-movable' : ''}`}
+                      style={{
+                        fontSize: `${hf.fontSize}pt`,
+                        color: hf.color,
+                        borderBottom:
+                          hf.showDividerLine && showHeaderText && (hf.headerLeft || hf.headerCenter || hf.headerRight)
+                            ? '1px solid #e2e8f0'
+                            : undefined,
+                        minHeight: 20,
+                        visibility: showHeaderText ? 'visible' : 'hidden',
+                        overflow: 'visible',
+                        transform:
+                          hf.headerFreeMove && hf.headerBoxPos
+                            ? `translate(${hf.headerBoxPos.x}px, ${hf.headerBoxPos.y}px)`
+                            : undefined,
+                      }}
+                    >
+                      {hf.headerFreeMove && showHeaderText && (
+                        <button
+                          type="button"
+                          className="hf-drag-handle no-print"
+                          title="Drag to move Header freely (Page # stays independent)"
+                          onMouseDown={(e) => startHFDrag(e, 'header')}
+                        >
+                          ✥ Header
+                        </button>
+                      )}
+                      <div className="hf-left">
+                        {showHeaderText ? (
+                          <input
+                            type="text"
+                            className="hf-editable-input"
+                            value={hf.headerLeft}
+                            aria-label="Header Left"
+                            style={{ textAlign: 'left', color: hf.color }}
+                            placeholder="Header Left..."
+                            onChange={(e) =>
+                              commitDoc((prev) => ({
+                                ...prev,
+                                pageSetup: {
+                                  ...prev.pageSetup,
+                                  headerFooter: { ...prev.pageSetup.headerFooter, headerLeft: e.target.value },
+                                },
+                              }))
+                            }
+                          />
+                        ) : null}
+                      </div>
+                      <div className="hf-center">
+                        {showHeaderText ? (
+                          <input
+                            type="text"
+                            className="hf-editable-input"
+                            value={hf.headerCenter}
+                            aria-label="Header Center"
+                            style={{ textAlign: 'center', color: hf.color }}
+                            onChange={(e) =>
+                              commitDoc((prev) => ({
+                                ...prev,
+                                pageSetup: {
+                                  ...prev.pageSetup,
+                                  headerFooter: { ...prev.pageSetup.headerFooter, headerCenter: e.target.value },
+                                },
+                              }))
+                            }
+                          />
+                        ) : null}
+                      </div>
+                      <div className="hf-right">
+                        {showHeaderText ? (
+                          <input
+                            type="text"
+                            className="hf-editable-input"
+                            value={hf.headerRight}
+                            aria-label="Header Right"
+                            style={{ textAlign: 'right', color: hf.color }}
+                            placeholder="Header Right..."
+                            onChange={(e) =>
+                              commitDoc((prev) => ({
+                                ...prev,
+                                pageSetup: {
+                                  ...prev.pageSetup,
+                                  headerFooter: { ...prev.pageSetup.headerFooter, headerRight: e.target.value },
+                                },
+                              }))
+                            }
+                          />
+                        ) : null}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Page Body Content */}
+                  <div className="report-page-content">
+                    {page.slices.map((slice, sIdx) => {
+                      const block = doc.blocks.find((b) => b.id === slice.blockId);
+                      if (!block) return null;
+                      const isActive = activeBlockId === block.id;
+                      const isDragTop = dragOver?.blockId === block.id && dragOver.pos === 'top';
+                      const isDragBottom = dragOver?.blockId === block.id && dragOver.pos === 'bottom';
+
+                      const renderQuickInsert = (placement: 'before' | 'after') => (
+                        <div className={`inline-insert-slot slot-${placement} no-print`}>
+                          <div className="inline-insert-pill">
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, {
+                                  id: nextId('p'),
+                                  type: 'paragraph',
+                                  html: '',
+                                  align: 'left',
+                                  listType: 'none',
+                                  indent: 0,
+                                });
+                              }}
+                            >
+                              + Text
+                            </button>
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, {
+                                  id: nextId('h'),
+                                  type: 'heading',
+                                  level: 1,
+                                  html: 'New Heading',
+                                  align: 'left',
+                                });
+                              }}
+                            >
+                              + H1
+                            </button>
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, {
+                                  id: nextId('h'),
+                                  type: 'heading',
+                                  level: 2,
+                                  html: 'Subheading',
+                                  align: 'left',
+                                });
+                              }}
+                            >
+                              + H2
+                            </button>
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, createTableBlock(4, 4));
+                              }}
+                            >
+                              + Table
+                            </button>
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, {
+                                  id: nextId('chk'),
+                                  type: 'checklist',
+                                  title: 'Checklist',
+                                  items: [
+                                    { id: nextId('ci'), state: 'checked', text: 'Item 1' },
+                                    { id: nextId('ci'), state: 'unchecked', text: 'Item 2' },
+                                  ],
+                                });
+                              }}
+                            >
+                              + ✓/✗
+                            </button>
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, createTextBoxBlock());
+                              }}
+                            >
+                              + Text Box
+                            </button>
+                            <button
+                              type="button"
+                              className="inline-insert-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                insertBlockRelative(block.id, placement, {
+                                  id: nextId('pb'),
+                                  type: 'pagebreak',
+                                });
+                              }}
+                            >
+                              + Page Break
+                            </button>
+                            {blockClipboard && (
+                              <button
+                                type="button"
+                                className="inline-insert-btn inline-paste-btn"
+                                title="Paste copied/cut block here"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  pasteBlockRelative(block.id, placement);
+                                }}
+                              >
+                                <ClipboardPaste size={11} /> Paste
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+
+                      return (
+                        <div
+                          key={`${slice.blockId}_${sIdx}`}
+                          data-wrap-block-id={block.id}
+                          className={`doc-block-wrap ${isActive ? 'active-block' : ''} ${
+                            isDragTop ? 'drag-over-top' : ''
+                          } ${isDragBottom ? 'drag-over-bottom' : ''}`}
+                          onClick={() => setActiveBlockId(block.id)}
+                          onDragOver={(e) => {
+                            if (!draggingBlockId || draggingBlockId === block.id) return;
+                            e.preventDefault();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const pos = e.clientY < rect.top + rect.height / 2 ? 'top' : 'bottom';
+                            setDragOver({ blockId: block.id, pos });
+                          }}
+                          onDragLeave={() => {
+                            if (dragOver?.blockId === block.id) setDragOver(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (draggingBlockId && draggingBlockId !== block.id) {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const pos = e.clientY < rect.top + rect.height / 2 ? 'top' : 'bottom';
+                              reorderBlock(draggingBlockId, block.id, pos);
+                            }
+                            setDraggingBlockId(null);
+                            setDragOver(null);
+                          }}
+                        >
+                          {sIdx === 0 && renderQuickInsert('before')}
+                          <div className="block-floating-actions no-print">
+                              <div
+                                className="block-mini-btn"
+                                draggable
+                                title="Drag onto any block or any page to move"
+                                style={{ cursor: 'grab' }}
+                                onDragStart={(e) => {
+                                  setDraggingBlockId(block.id);
+                                  e.dataTransfer.effectAllowed = 'move';
+                                  e.dataTransfer.setData('text/plain', block.id);
+                                }}
+                                onDragEnd={() => {
+                                  setDraggingBlockId(null);
+                                  setDragOver(null);
+                                }}
+                              >
+                                <GripVertical size={12} />
+                              </div>
+                              <button
+                                type="button"
+                                className="block-mini-btn"
+                                title="Move Block Up"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveBlock(block.id, -1);
+                                }}
+                              >
+                                <ArrowUp size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="block-mini-btn"
+                                title="Move Block Down"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  moveBlock(block.id, 1);
+                                }}
+                              >
+                                <ArrowDown size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="block-mini-btn"
+                                title="Copy Block (Ctrl+Alt+C)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copyBlock(block.id);
+                                }}
+                              >
+                                <Copy size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="block-mini-btn"
+                                title="Cut Block (Ctrl+Alt+X)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  cutBlock(block.id);
+                                }}
+                              >
+                                <Scissors size={11} />
+                              </button>
+                              {blockClipboard && (
+                                <button
+                                  type="button"
+                                  className="block-mini-btn"
+                                  title="Paste Copied Block Below (Ctrl+Alt+V)"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    pasteBlockRelative(block.id, 'after');
+                                  }}
+                                >
+                                  <ClipboardPaste size={11} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="block-mini-btn del"
+                                title="Delete Block (Delete)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  deleteBlock(block.id);
+                                }}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+
+                            <BlockRenderer
+                              block={block}
+                              defaults={doc.defaults}
+                              headingNumber={headingNumbers[block.id]}
+                              paragraphNumber={paragraphNumbers[block.id]}
+                              tocEntries={tocEntries}
+                              activeBlockId={activeBlockId}
+                              activeCell={activeCell}
+                              selectedRange={selectedRange}
+                              onSelectCell={(sel) => {
+                                setActiveCell(sel);
+                                const tbl = doc.blocks.find((b) => b.id === sel.blockId) as TableBlock | undefined;
+                                const c = tbl?.rows[sel.row]?.[sel.col];
+                                if (c) setFormulaDraft(c.raw);
+                              }}
+                              onSelectRange={setSelectedRange}
+                              onFocusBlock={(id) => {
+                                setActiveBlockId(id);
+                                const blk = doc.blocks.find((b) => b.id === id);
+                                if (blk?.type === 'table') {
+                                  setActiveTab((curr) => (curr === 'page' ? curr : 'table'));
+                                } else {
+                                  setActiveCell(null);
+                                }
+                              }}
+                              onUpdateBlock={updateBlock}
+                              onJumpToBlock={jumpToBlock}
+                              onAddParagraphAfter={addParagraphAfter}
+                              onSplitParagraph={splitParagraph}
+                              onBackspaceEmptyBlock={backspaceEmptyBlock}
+                              tableSlice={
+                                slice.tableRowStart !== undefined
+                                  ? {
+                                      rowStart: slice.tableRowStart,
+                                      rowEnd: slice.tableRowEnd,
+                                      repeatHeader: slice.repeatTableHeader,
+                                    }
+                                  : undefined
+                              }
+                              isFormulaBarSelecting={isFormulaFocused && formulaDraft.trim().startsWith('=')}
+                              activeFormulaPreview={isFormulaFocused ? formulaDraft : selectedCellRaw}
+                              onInsertFormulaRef={handleInsertFormulaRefFromCanvas}
+                              swapPendingCell={swapPendingCell}
+                              onSetSwapPendingCell={setSwapPendingCell}
+                              onSaveTableTemplate={(tbl) =>
+                                setTemplateLibState({ open: true, mode: 'save-table', table: tbl })
+                              }
+                              allTables={allTables}
+                              highlightFixedVar={highlightFixedVar}
+                              onUndo={handleUndo}
+                              onRedo={handleRedo}
+                              onTransferToPageAtPoint={transferBlockToPageAtPoint}
+                              onScanImageTableWithOcr={async (imgSrc, blockId) => {
+                                const res = await runOfflineOcrDetailed(imgSrc, {
+                                  enhanceContrast: true,
+                                  forceTable: true,
+                                  caption: 'Scanned Figure Table (Offline OCR)',
+                                });
+                                if (res.blocks.length > 0) {
+                                  insertBlockRelative(blockId, 'after', res.blocks[0]);
+                                } else {
+                                  window.alert('No readable table detected in this figure.');
+                                }
+                              }}
+                            />
+                            {renderQuickInsert('after')}
+                          </div>
+                      );
+                    })}
+
+                    {/* Click any empty space on a page to start typing right on that page */}
+                    <div
+                      className="page-empty-hint no-print"
+                      onClick={() => {
+                        const lastSlice = page.slices[page.slices.length - 1];
+                        const anchorId = lastSlice?.blockId ?? null;
+                        const anchorBlock = anchorId ? doc.blocks.find((b) => b.id === anchorId) : null;
+                        if (anchorBlock?.type === 'paragraph' && stripHtmlToText(anchorBlock.html) === '') {
+                          setActiveBlockId(anchorBlock.id);
+                          const el = document.querySelector<HTMLElement>(`[data-block-id="${anchorBlock.id}"]`);
+                          el?.focus();
+                        } else {
+                          insertBlockRelative(anchorId, 'after', {
+                            id: nextId('p'),
+                            type: 'paragraph',
+                            html: '',
+                            align: 'left',
+                            listType: 'none',
+                            indent: 0,
+                          });
+                        }
+                      }}
+                    >
+                      <span>Click empty page space to write here, or hover between blocks for + Insert</span>
+                    </div>
+                  </div>
+
+                  {/* Footer Band (Inline Editable + Page Range + Optional Free-Move Drag, Independent of Page Number) */}
+                  {(hf.footerEnabled || pnPos.startsWith('footer-')) && (
+                    <div
+                      className={`page-footer-band ${hf.footerFreeMove ? 'hf-free-movable' : ''}`}
+                      style={{
+                        fontSize: `${hf.fontSize}pt`,
+                        color: hf.color,
+                        borderTop:
+                          hf.showDividerLine && showFooterText && (hf.footerLeft || hf.footerCenter || hf.footerRight)
+                            ? '1px solid #e2e8f0'
+                            : undefined,
+                        minHeight: 20,
+                        visibility: showFooterText ? 'visible' : 'hidden',
+                        overflow: 'visible',
+                        transform:
+                          hf.footerFreeMove && hf.footerBoxPos
+                            ? `translate(${hf.footerBoxPos.x}px, ${hf.footerBoxPos.y}px)`
+                            : undefined,
+                      }}
+                    >
+                      {hf.footerFreeMove && showFooterText && (
+                        <button
+                          type="button"
+                          className="hf-drag-handle no-print"
+                          title="Drag to move Footer freely (Page # stays independent)"
+                          onMouseDown={(e) => startHFDrag(e, 'footer')}
+                        >
+                          ✥ Footer
+                        </button>
+                      )}
+                      <div className="hf-left">
+                        {showFooterText ? (
+                          <input
+                            type="text"
+                            className="hf-editable-input"
+                            value={hf.footerLeft}
+                            aria-label="Footer Left"
+                            style={{ textAlign: 'left', color: hf.color }}
+                            placeholder="Footer Left..."
+                            onChange={(e) =>
+                              commitDoc((prev) => ({
+                                ...prev,
+                                pageSetup: {
+                                  ...prev.pageSetup,
+                                  headerFooter: { ...prev.pageSetup.headerFooter, footerLeft: e.target.value },
+                                },
+                              }))
+                            }
+                          />
+                        ) : null}
+                      </div>
+                      <div className="hf-center">
+                        {showFooterText ? (
+                          <input
+                            type="text"
+                            className="hf-editable-input"
+                            value={hf.footerCenter}
+                            aria-label="Footer Center"
+                            style={{ textAlign: 'center', color: hf.color }}
+                            onChange={(e) =>
+                              commitDoc((prev) => ({
+                                ...prev,
+                                pageSetup: {
+                                  ...prev.pageSetup,
+                                  headerFooter: { ...prev.pageSetup.headerFooter, footerCenter: e.target.value },
+                                },
+                              }))
+                            }
+                          />
+                        ) : null}
+                      </div>
+                      <div className="hf-right">
+                        {showFooterText ? (
+                          <input
+                            type="text"
+                            className="hf-editable-input"
+                            value={hf.footerRight}
+                            aria-label="Footer Right"
+                            style={{ textAlign: 'right', color: hf.color }}
+                            placeholder="Footer Right..."
+                            onChange={(e) =>
+                              commitDoc((prev) => ({
+                                ...prev,
+                                pageSetup: {
+                                  ...prev.pageSetup,
+                                  headerFooter: { ...prev.pageSetup.headerFooter, footerRight: e.target.value },
+                                },
+                              }))
+                            }
+                          />
+                        ) : null}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        </main>
+      </div>
+
+      {/* Hidden Offscreen Measurement Sandbox for Accurate Pagination */}
+      <div
+        ref={measureRef}
+        className="measure-sandbox"
+        style={{
+          width: `${geometry.contentWidthPx}px`,
+          fontFamily: doc.defaults.fontFamily,
+          color: doc.defaults.textColor,
+        }}
+      >
+        {doc.blocks.map((block) => (
+          <div key={block.id} data-measure-block-id={block.id}>
+            <BlockRenderer
+              block={block}
+              defaults={doc.defaults}
+              headingNumber={headingNumbers[block.id]}
+              paragraphNumber={paragraphNumbers[block.id]}
+              tocEntries={tocEntries}
+              activeCell={null}
+              allTables={allTables}
+              onSelectCell={() => {}}
+              onFocusBlock={() => {}}
+              onUpdateBlock={() => {}}
+              isMeasurement
+            />
+          </div>
+        ))}
+      </div>
+
+      {/* Bottom Status Bar */}
+      <footer className="status-bar no-print">
+        <div className="status-bar-left">
+          <span>
+            <strong>{pages.length}</strong> {pages.length === 1 ? 'Page' : 'Pages'} ({doc.pageSetup.size}{' '}
+            {doc.pageSetup.orientation})
+          </span>
+          <span>
+            <strong>{stats.words}</strong> Words
+          </span>
+          <span>
+            <strong>{stats.tables}</strong> Tables
+          </span>
+          <span>
+            Checkboxes: <strong style={{ color: '#15803d' }}>✓ {stats.checked}</strong> /{' '}
+            <strong style={{ color: '#b91c1c' }}>✗ {stats.crossed}</strong>
+          </span>
+          <span>Numbering: <strong>{pageNumRangeText}</strong></span>
+          {freeMoveWarnings.length > 0 && (
+            <span style={{ color: '#dc2626', fontWeight: 700 }} title={freeMoveWarnings.join('\n')}>
+              ⚠ {freeMoveWarnings[0]}
+            </span>
+          )}
+          {swapPendingCell && (
+            <span style={{ color: '#d97706', fontWeight: 700 }}>
+              Swap Mode: Click any target cell in the table to swap with it (or click Cancel Swap)
+            </span>
+          )}
+        </div>
+
+        <div className="status-bar-right">
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ height: 20 }}
+            onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(2))))}
+            title="Zoom Out"
+          >
+            <ZoomOut size={12} />
+          </button>
+          <span style={{ minWidth: 38, textAlign: 'center', fontWeight: 600 }}>{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ height: 20 }}
+            onClick={() => setZoom((z) => Math.min(1.4, Number((z + 0.1).toFixed(2))))}
+            title="Zoom In"
+          >
+            <ZoomIn size={12} />
+          </button>
+          <button
+            type="button"
+            className="tool-btn"
+            style={{ height: 20 }}
+            onClick={() => setZoom(1)}
+          >
+            100%
+          </button>
+        </div>
+      </footer>
+
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
+      {showTemplates && (
+        <TemplatesModal
+          onSelect={(newDoc) => {
+            commitDoc(() => newDoc);
+            setActiveBlockId(null);
+            setActiveCell(null);
+          }}
+          onClose={() => setShowTemplates(false)}
+        />
+      )}
+      {showFindReplace && (
+        <FindReplaceModal onFindReplace={handleFindReplace} onClose={() => setShowFindReplace(false)} />
+      )}
+      {showWatermarkModal && (
+        <WatermarkModal
+          watermark={activeWatermark}
+          totalPages={pages.length}
+          onChange={updateWatermark}
+          onClose={() => setShowWatermarkModal(false)}
+        />
+      )}
+      {showFormulaHelp && <FormulaHelpModal onClose={() => setShowFormulaHelp(false)} />}
+      {showAbout && <AboutModal onClose={() => setShowAbout(false)} />}
+      {showDocImport && (
+        <DocumentImportModal
+          hasActiveTable={Boolean(activeTable)}
+          onInsertIntoActiveTable={(scannedTable) => {
+            if (!activeTable) return;
+            const startR = activeCell?.blockId === activeTable.id ? activeCell.row : 0;
+            const startC = activeCell?.blockId === activeTable.id ? activeCell.col : 0;
+            const neededRows = startR + scannedTable.rows.length;
+            const currentCols = activeTable.rows[0]?.length ?? 0;
+            const neededCols = Math.max(currentCols, startC + (scannedTable.rows[0]?.length ?? 0));
+
+            const mergedRows = activeTable.rows.map((r) => [...r]);
+            while (mergedRows.length < neededRows) {
+              mergedRows.push(
+                Array.from({ length: neededCols }, () => createCell())
+              );
+            }
+            for (let r = 0; r < mergedRows.length; r++) {
+              while (mergedRows[r].length < neededCols) {
+                mergedRows[r].push(createCell());
+              }
+            }
+            scannedTable.rows.forEach((sRow, dr) => {
+              sRow.forEach((sCell, dc) => {
+                mergedRows[startR + dr][startC + dc] = { ...sCell };
+              });
+            });
+            const colWidths =
+              neededCols > currentCols
+                ? Array.from({ length: neededCols }, () => Number((100 / neededCols).toFixed(2)))
+                : activeTable.colWidths;
+            updateBlock({ ...activeTable, colWidths, rows: mergedRows });
+          }}
+          onInsertBlocks={(imported, mode) => {
+            if (imported.length === 0) return;
+            commitDoc((prev) => {
+              if (mode === 'replace') {
+                return { ...prev, blocks: imported };
+              }
+              const idx = activeBlockId ? prev.blocks.findIndex((b) => b.id === activeBlockId) : -1;
+              const copy = [...prev.blocks];
+              if (idx >= 0) copy.splice(idx + 1, 0, ...imported);
+              else copy.push(...imported);
+              return { ...prev, blocks: copy };
+            });
+            setActiveBlockId(imported[0].id);
+          }}
+          onClose={() => setShowDocImport(false)}
+        />
+      )}
+      {showBatchGenerator && (
+        <BatchReportModal
+          currentDoc={doc}
+          onLoadSingleBatchDoc={(batchDoc) => {
+            commitDoc(() => batchDoc);
+            setActiveBlockId(null);
+            setActiveCell(null);
+            setSelectedRange(null);
+          }}
+          onClose={() => setShowBatchGenerator(false)}
+        />
+      )}
+      {templateLibState.open && (
+        <TemplateLibraryModal
+          currentDoc={doc}
+          initialSaveMode={templateLibState.mode}
+          initialSaveTable={templateLibState.table ?? null}
+          onInsertBlock={(blk) => insertBlockAfterActive(blk)}
+          onLoadReport={(nextDoc) => {
+            commitDoc(() => nextDoc);
+            setActiveBlockId(null);
+            setActiveCell(null);
+            setSelectedRange(null);
+          }}
+          onClose={() => setTemplateLibState({ open: false, mode: 'browse', table: null })}
+        />
+      )}
+    </div>
+  );
+}
+
+export default App;

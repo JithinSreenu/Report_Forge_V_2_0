@@ -1,0 +1,560 @@
+import { describe, expect, it } from 'vitest';
+import { convertHtmlToBlocks, convertRawTextToBlocks } from '../documentImporter';
+import { detectAutoRange, extractReferencedCellKeys, filterFormulaCatalog } from '../formulaCatalog';
+import { evaluateCellValidation, evaluateTable, shiftFormulaReferences } from '../formulaEngine';
+import {
+  computePageNumberLabel,
+  detectFreeMoveCollisions,
+  getPageDimensionsMm,
+  getPageGeometryPx,
+  shouldRenderHeaderFooterBand,
+} from '../paginationEngine';
+import { buildTableFromVisionGrid, cluster1DLines } from '../visionTableOcr';
+import { instantiateBatchDocument } from '../batchGenerator';
+import {
+  parseClipboardTableData,
+  parseTesseractTsvToTokens,
+  reconstructBlocksFromSpatialTokens,
+} from '../spatialTableParser';
+import {
+  createCell,
+  createRevisionBlock,
+  createTableBlock,
+  deleteTableRow,
+  fillDownTableColumn,
+  findNextVisibleCell,
+  insertTableColumn,
+  insertTableRow,
+  mergeTableCells,
+  moveTableColumn,
+  moveTableRow,
+  shiftTableCell,
+  splitTableCell,
+  swapTableCells,
+} from '../tableOps';
+import { createStandardReportDocument } from '../../data/defaultReport';
+import {
+  DEFAULT_TEMPLATE_CLASSES,
+  addTemplateClass,
+  instantiateReportFromTemplate,
+  loadTemplateClasses,
+  removeTemplateClass,
+  resetDocumentVariableValues,
+  resolveTableMainHeading,
+} from '../templateLibrary';
+
+describe('Excel-like Formula Engine', () => {
+  it('evaluates arithmetic, SUM, AVERAGE, IF, and percentage formats', () => {
+    const table = createTableBlock(4, 4, {
+      headers: ['Item', 'Qty', 'Price', 'Total'],
+    });
+    table.rows[1][1].raw = '3';
+    table.rows[1][2].raw = '100';
+    table.rows[1][3].raw = '=B2*C2';
+
+    table.rows[2][1].raw = '2';
+    table.rows[2][2].raw = '250';
+    table.rows[2][3].raw = '=B3*C3';
+
+    table.rows[3][1].raw = '=SUM(B2:B3)';
+    table.rows[3][2].raw = '=AVERAGE(C2:C3)';
+    table.rows[3][3].raw = '=SUM(D2:D3)';
+
+    const ev = evaluateTable(table.rows);
+    expect(ev[1][3].value).toBe(300);
+    expect(ev[2][3].value).toBe(500);
+    expect(ev[3][1].value).toBe(5);
+    expect(ev[3][2].value).toBe(175);
+    expect(ev[3][3].value).toBe(800);
+  });
+
+  it('evaluates CHECKED, CROSSED, and PASSRATE over checkbox cells', () => {
+    const rows = [
+      [createCell({ raw: 'Check' }), createCell({ raw: 'Stat' })],
+      [createCell({ kind: 'checkbox', checkState: 'checked' }), createCell({ raw: '' })],
+      [createCell({ kind: 'checkbox', checkState: 'checked' }), createCell({ raw: '' })],
+      [createCell({ kind: 'checkbox', checkState: 'crossed' }), createCell({ raw: '' })],
+      [createCell({ kind: 'checkbox', checkState: 'unchecked' }), createCell({ raw: '' })],
+      [createCell({ raw: '=CHECKED(A2:A5)' }), createCell({ raw: '=PASSRATE(A2:A5)' })],
+    ];
+    rows[5][1].numberFormat = 'percent';
+    const ev = evaluateTable(rows);
+    expect(ev[5][0].value).toBe(2);
+    expect(ev[5][1].display).toBe('66.67%');
+  });
+
+  it('detects cyclic references and division by zero', () => {
+    const rows = [
+      [createCell({ raw: '=B1' }), createCell({ raw: '=A1' }), createCell({ raw: '=10/0' })],
+    ];
+    const ev = evaluateTable(rows);
+    expect(ev[0][0].error).toBe('#CYCLE!');
+    expect(ev[0][2].error).toBe('#DIV/0!');
+  });
+});
+
+describe('Table Row/Column Insertion & Formula Reference Shifting', () => {
+  it('shifts formula references when inserting intermediate, first, and last rows/columns', () => {
+    expect(shiftFormulaReferences('=SUM(B2:B4)', 'row', 2, 1)).toBe('=SUM(B2:B5)');
+    expect(shiftFormulaReferences('=B2*C2', 'col', 1, 1)).toBe('=C2*D2');
+
+    let tbl = createTableBlock(4, 3, { headers: ['Name', 'Val', 'Double'] });
+    tbl.rows[1][1].raw = '10';
+    tbl.rows[1][2].raw = '=B2*2';
+    tbl.rows[2][1].raw = '20';
+    tbl.rows[2][2].raw = '=B3*2';
+    tbl.rows[3][1].raw = '=SUM(B2:B3)';
+    tbl.rows[3][2].raw = '=SUM(C2:C3)';
+
+    // Insert intermediate row below row index 1 (at index 2)
+    tbl = insertTableRow(tbl, 'below', 1);
+    expect(tbl.rows.length).toBe(5);
+    expect(tbl.rows[4][1].raw).toBe('=SUM(B2:B4)');
+
+    // Insert column at first (index 0)
+    tbl = insertTableColumn(tbl, 'first', 0);
+    expect(tbl.rows[0].length).toBe(4);
+    expect(tbl.rows[4][2].raw).toBe('=SUM(C2:C4)');
+
+    // Delete intermediate row
+    tbl = deleteTableRow(tbl, 2);
+    expect(tbl.rows.length).toBe(4);
+    expect(tbl.rows[3][2].raw).toBe('=SUM(C2:C3)');
+  });
+});
+
+describe('Page Numbering Start/End Range', () => {
+  it('honors startFromPage, endAtPage, startNumber, and format', () => {
+    const cfg = {
+      enabled: true,
+      startFromPage: 2,
+      endAtPage: 4,
+      startNumber: 1,
+      format: 'page-of' as const,
+      position: 'footer-right' as const,
+      prefix: '',
+      suffix: '',
+    };
+
+    expect(computePageNumberLabel(1, 5, cfg)).toBeNull();
+    expect(computePageNumberLabel(2, 5, cfg)).toBe('Page 1 of 3');
+    expect(computePageNumberLabel(3, 5, cfg)).toBe('Page 2 of 3');
+    expect(computePageNumberLabel(4, 5, cfg)).toBe('Page 3 of 3');
+    expect(computePageNumberLabel(5, 5, cfg)).toBeNull();
+  });
+});
+
+describe('Formula Catalog, Autocomplete & AutoSum Range Detection', () => {
+  it('filters formulas by prefix and detects vertical/horizontal numeric ranges', () => {
+    expect(filterFormulaCatalog('=su').map((f) => f.name)).toContain('SUM');
+    expect(filterFormulaCatalog('=pass').map((f) => f.name)).toContain('PASSRATE');
+
+    const tbl = createTableBlock(4, 3);
+    tbl.rows[1][1].raw = '10';
+    tbl.rows[2][1].raw = '20';
+    expect(detectAutoRange(tbl.rows, 3, 1)).toBe('B2:B3');
+
+    const refs = extractReferencedCellKeys('=SUM(B2:B3)+C1');
+    expect(refs.has('1:1')).toBe(true);
+    expect(refs.has('2:1')).toBe(true);
+    expect(refs.has('0:2')).toBe(true);
+  });
+});
+
+describe('Cell, Row, Column Swap/Shift & Custom Page Sizes', () => {
+  it('swaps and shifts individual cells, rows, and columns with formula remapping', () => {
+    let tbl = createTableBlock(3, 3, { headers: ['Name', 'Qty', 'Total'] });
+    tbl.rows[1][0].raw = 'Alpha';
+    tbl.rows[1][1].raw = '10';
+    tbl.rows[1][2].raw = '=B2*2';
+    tbl.rows[2][0].raw = 'Beta';
+    tbl.rows[2][1].raw = '20';
+    tbl.rows[2][2].raw = '=B3*2';
+
+    // Swap individual cells A2 and A3
+    tbl = swapTableCells(tbl, 1, 0, 2, 0);
+    expect(tbl.rows[1][0].raw).toBe('Beta');
+    expect(tbl.rows[2][0].raw).toBe('Alpha');
+
+    // Shift cell B2 down (swaps with B3)
+    const shifted = shiftTableCell(tbl, 1, 1, 'down');
+    expect(shifted.nextRow).toBe(2);
+    expect(shifted.table.rows[1][1].raw).toBe('20');
+    expect(shifted.table.rows[2][1].raw).toBe('10');
+
+    // Move row 1 down (remaps B2 <-> B3 in formulas)
+    const movedRow = moveTableRow(shifted.table, 1, 'down');
+    expect(movedRow.nextRow).toBe(2);
+    expect(movedRow.table.rows[2][2].raw).toBe('=B3*2');
+    expect(movedRow.table.rows[1][2].raw).toBe('=B2*2');
+
+    // Move column 1 right (swaps Qty and Total and remaps B -> C)
+    const movedCol = moveTableColumn(movedRow.table, 1, 'right');
+    expect(movedCol.nextCol).toBe(2);
+    expect(movedCol.table.rows[0][2].raw).toBe('Qty');
+    expect(movedCol.table.rows[1][1].raw).toBe('=C2*2');
+
+    // Range SUM(D2:D5) stays D2:D5 when swapping internal rows 1 and 2 (Excel rows 2 and 3)
+    const sumTbl = createTableBlock(6, 4);
+    sumTbl.rows[5][3].raw = '=SUM(D2:D5)';
+    const afterSwapInsideRange = moveTableRow(sumTbl, 1, 'down');
+    expect(afterSwapInsideRange.table.rows[5][3].raw).toBe('=SUM(D2:D5)');
+  });
+
+  it('computes standard and custom page dimensions accurately', () => {
+    expect(getPageDimensionsMm('A5', 'portrait')).toEqual({ widthMm: 148, heightMm: 210 });
+    expect(getPageDimensionsMm('A4', 'landscape')).toEqual({ widthMm: 297, heightMm: 210 });
+    expect(getPageDimensionsMm('Custom', 'portrait', { width: 190, height: 260 })).toEqual({
+      widthMm: 190,
+      heightMm: 260,
+    });
+  });
+});
+
+describe('Document & OCR Text/HTML Converter', () => {
+  it('converts raw OCR/text with headings, aligned tables, and checklists into editable blocks', () => {
+    const sample = `
+1. Inspection Overview
+All systems checked below.
+
+Item   Status   Score
+Motor  ✓        95
+Valve  ✗        40
+
+[x] Safety lock engaged
+[ ] Final sign-off pending
+`;
+    const blocks = convertRawTextToBlocks(sample, { mode: 'auto' });
+    expect(blocks.some((b) => b.type === 'heading' && b.html.includes('Inspection Overview'))).toBe(true);
+    const tbl = blocks.find((b) => b.type === 'table');
+    expect(tbl).toBeDefined();
+    if (tbl && tbl.type === 'table') {
+      expect(tbl.rows.length).toBe(3);
+      expect(tbl.rows[1][1].kind).toBe('checkbox');
+      expect(tbl.rows[1][1].checkState).toBe('checked');
+      expect(tbl.rows[2][1].checkState).toBe('crossed');
+    }
+    const chk = blocks.find((b) => b.type === 'checklist');
+    expect(chk).toBeDefined();
+    if (chk && chk.type === 'checklist') {
+      expect(chk.items[0].state).toBe('checked');
+      expect(chk.items[1].state).toBe('unchecked');
+    }
+  });
+
+  it('converts HTML tables and headings into editable blocks', () => {
+    const html = '<h1>Summary</h1><p>Hello world</p><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>';
+    const blocks = convertHtmlToBlocks(html);
+    expect(blocks.map((b) => b.type)).toEqual(['heading', 'paragraph', 'table']);
+  });
+});
+
+describe('Merge/Split Cells, Spatial Table Scan & Aligned Copy/Paste', () => {
+  it('merges rectangular cell ranges, skips merged slaves during navigation & formulas, and splits cleanly', () => {
+    let tbl = createTableBlock(3, 3, { headers: ['A', 'B', 'C'] });
+    tbl.rows[1][0].raw = '10';
+    tbl.rows[1][1].raw = '20';
+    tbl.rows[2][0].raw = '30';
+    tbl.rows[2][2].raw = '=SUM(A2:B3)';
+
+    tbl = mergeTableCells(tbl, {
+      blockId: tbl.id,
+      startRow: 1,
+      startCol: 0,
+      endRow: 2,
+      endCol: 1,
+    });
+
+    expect(tbl.rows[1][0].rowSpan).toBe(2);
+    expect(tbl.rows[1][0].colSpan).toBe(2);
+    expect(tbl.rows[1][1].mergedInto).toEqual({ r: 1, c: 0 });
+    expect(tbl.rows[2][0].mergedInto).toEqual({ r: 1, c: 0 });
+    expect(tbl.rows[2][1].mergedInto).toEqual({ r: 1, c: 0 });
+
+    // Navigation right from (1,0) skips merged (1,1) and lands at (1,2)
+    expect(findNextVisibleCell(tbl, 1, 0, 'right')).toEqual({ row: 1, col: 2 });
+
+    // Formula engine counts anchor cell (10) once and ignores mergedInto slaves
+    const ev = evaluateTable(tbl.rows);
+    expect(ev[2][2].value).toBe(10);
+
+    // Unmerge back to 1x1 cells
+    tbl = splitTableCell(tbl, 1, 0);
+    expect(tbl.rows[1][0].rowSpan).toBeUndefined();
+    expect(tbl.rows[1][1].mergedInto).toBeUndefined();
+  });
+
+  it('reconstructs exact-column OCR/spatial tables with empty cells and parses aligned clipboard data', () => {
+    const tsv = [
+      'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext',
+      '5\t1\t1\t1\t1\t1\t20\t20\t45\t14\t95\tItem',
+      '5\t1\t1\t1\t1\t2\t180\t20\t55\t14\t95\tStatus',
+      '5\t1\t1\t1\t1\t3\t320\t20\t50\t14\t95\tAmount',
+      '5\t1\t1\t1\t2\t1\t20\t50\t60\t14\t95\tPump',
+      // middle cell intentionally empty on row 2
+      '5\t1\t1\t1\t2\t2\t320\t50\t45\t14\t95\t450.00',
+      '5\t1\t1\t1\t3\t1\t20\t80\t50\t14\t95\tValve',
+      '5\t1\t1\t1\t3\t2\t180\t80\t18\t14\t95\t✓',
+      '5\t1\t1\t1\t3\t3\t320\t80\t45\t14\t95\t120.00',
+    ].join('\n');
+
+    const tokens = parseTesseractTsvToTokens(tsv);
+    const blocks = reconstructBlocksFromSpatialTokens(tokens, { forceTable: true });
+    expect(blocks.length).toBe(1);
+    const tbl = blocks[0];
+    expect(tbl.type).toBe('table');
+    if (tbl.type === 'table') {
+      expect(tbl.rows.length).toBe(3);
+      expect(tbl.rows[0].length).toBe(3);
+      expect(tbl.rows[1][0].raw).toBe('Pump');
+      expect(tbl.rows[1][1].raw).toBe(''); // Empty middle column preserved!
+      expect(tbl.rows[1][2].raw).toBe('450.00');
+      expect(tbl.rows[2][1].kind).toBe('checkbox');
+      expect(tbl.rows[2][1].checkState).toBe('checked');
+    }
+
+    expect(parseClipboardTableData('', 'A\tB\n10\t20')).toEqual([
+      ['A', 'B'],
+      ['10', '20'],
+    ]);
+    expect(parseClipboardTableData('', 'Col1,Col2\n1,2')).toEqual([
+      ['Col1', 'Col2'],
+      ['1', '2'],
+    ]);
+  });
+});
+
+describe('Header/Footer Page Ranges & Next-Version Template Instantiation', () => {
+  it('filters header/footer visibility per physical page range', () => {
+    const hf = {
+      headerEnabled: true,
+      headerStartPage: 2,
+      headerEndPage: 4,
+      headerLeft: 'H',
+      headerCenter: '',
+      headerRight: '',
+      footerEnabled: true,
+      footerStartPage: 3,
+      footerEndPage: null,
+      footerLeft: 'F',
+      footerCenter: '',
+      footerRight: '',
+      differentFirstPage: false,
+      showDividerLine: true,
+      fontSize: 9,
+      color: '#475569',
+    };
+    expect(shouldRenderHeaderFooterBand(1, hf, 'header')).toBe(false);
+    expect(shouldRenderHeaderFooterBand(2, hf, 'header')).toBe(true);
+    expect(shouldRenderHeaderFooterBand(4, hf, 'header')).toBe(true);
+    expect(shouldRenderHeaderFooterBand(5, hf, 'header')).toBe(false);
+    expect(shouldRenderHeaderFooterBand(2, hf, 'footer')).toBe(false);
+    expect(shouldRenderHeaderFooterBand(3, hf, 'footer')).toBe(true);
+  });
+
+  it('retains fixed blocks/cells/formulas and clears variable values for Next-Version reports', () => {
+    const doc = createStandardReportDocument();
+    const tbl = doc.blocks.find((b) => b.type === 'table');
+    expect(tbl).toBeDefined();
+    if (tbl && tbl.type === 'table') {
+      tbl.rows[1][0].lockedFixed = true;
+    }
+    const nextDoc = instantiateReportFromTemplate(
+      {
+        id: 'tmpl_test',
+        name: 'Next Ver Test',
+        className: 'QA',
+        kind: 'report',
+        description: '',
+        tags: [],
+        searchText: '',
+        createdAt: new Date().toISOString(),
+        fixedBlockIds: doc.blocks.filter((b) => b.type === 'heading').map((b) => b.id),
+        payload: doc,
+      },
+      { clearVariableValues: true, newVersionLabel: 'v2.0' }
+    );
+    expect(nextDoc).not.toBeNull();
+    const nextTbl = nextDoc!.blocks.find((b) => b.type === 'table');
+    if (nextTbl && nextTbl.type === 'table') {
+      // Fixed cell retained
+      expect(nextTbl.rows[1][0].raw).not.toBe('');
+      // Formulas retained in summary/calculated columns
+      expect(nextTbl.rows[1][4].raw.startsWith('=')).toBe(true);
+      // Variable numeric input cleared
+      expect(nextTbl.rows[1][2].raw).toBe('');
+    }
+    const cover = nextDoc!.blocks.find((b) => b.type === 'cover');
+    if (cover && cover.type === 'cover') {
+      expect(cover.version).toBe('v2.0');
+    }
+  });
+
+  it('uses C32, C25, CUSCE, CUSCE-FT classes, supports add/remove classes, and auto-fills table main heading', () => {
+    expect(DEFAULT_TEMPLATE_CLASSES).toEqual(['C32', 'C25', 'CUSCE', 'CUSCE-FT']);
+    expect(loadTemplateClasses()).toEqual(['C32', 'C25', 'CUSCE', 'CUSCE-FT']);
+
+    const added = addTemplateClass('C40-SP');
+    expect(added).toContain('C40-SP');
+    const removed = removeTemplateClass('C25');
+    expect(removed).not.toContain('C25');
+    expect(removed).toContain('CUSCE-FT');
+
+    // Table with caption uses caption as main heading
+    const doc = createStandardReportDocument();
+    const firstTbl = doc.blocks.find((b) => b.type === 'table');
+    expect(firstTbl).toBeDefined();
+    if (firstTbl && firstTbl.type === 'table') {
+      expect(resolveTableMainHeading(doc, firstTbl)).toContain('Quarterly Resource Allocation');
+      // Table without caption uses preceding main heading above the table
+      const captionless = { ...firstTbl, caption: '' };
+      doc.blocks = doc.blocks.map((b) => (b.id === firstTbl.id ? captionless : b));
+      expect(resolveTableMainHeading(doc, captionless)).toBe('Financial & Resource Breakdown');
+    }
+  });
+});
+
+describe('Cross-Table Formulas, Spec Validation, Fill Down, Revision History & Batch Reports', () => {
+  it('evaluates cross-table references (T1.B2, SUM(T1.B2:B3)), spec tolerances, and Ctrl+D Fill Down', () => {
+    const t1 = createTableBlock(3, 2, { headers: ['Item', 'Val'] });
+    t1.rows[1][1].raw = '25';
+    t1.rows[2][1].raw = '35';
+
+    let t2 = createTableBlock(4, 3, { headers: ['Metric', 'A', 'B'] });
+    t2.rows[1][0].raw = 'Sum T1';
+    t2.rows[1][1].raw = '=SUM(T1.B2:B3)';
+    t2.rows[1][2].raw = '=B2*2';
+    t2.rows[2][1].raw = '15';
+    t2.rows[3][1].raw = '80';
+
+    // Fill down formula from C2 (=B2*2) into C3 (=B3*2) and C4 (=B4*2)
+    t2 = fillDownTableColumn(t2, {
+      blockId: t2.id,
+      startRow: 1,
+      startCol: 2,
+      endRow: 3,
+      endCol: 2,
+    });
+    expect(t2.rows[2][2].raw).toBe('=B3*2');
+    expect(t2.rows[3][2].raw).toBe('=B4*2');
+
+    const ev2 = evaluateTable(t2.rows, [t1, t2]);
+    expect(ev2[1][1].value).toBe(60);
+    expect(ev2[1][2].value).toBe(120);
+    expect(ev2[2][2].value).toBe(30);
+    expect(ev2[3][2].value).toBe(160);
+
+    // Conditional Spec Validation
+    expect(evaluateCellValidation(ev2[2][2], { mode: 'range', min: 10, max: 50 })).toBe('pass');
+    expect(evaluateCellValidation(ev2[3][2], { mode: 'range', min: 10, max: 50 })).toBe('fail');
+    expect(
+      evaluateCellValidation({ display: 'PASS', value: 'PASS', isFormula: false }, { mode: 'passfail' })
+    ).toBe('pass');
+  });
+
+  it('appends revision history on next-version templates, resets variable values, and batch-instantiates Excel rows', () => {
+    const doc = createStandardReportDocument();
+    doc.blocks.push(createRevisionBlock());
+    const tbl = doc.blocks.find((b) => b.type === 'table');
+    if (tbl && tbl.type === 'table') {
+      tbl.rows[1][0].lockedFixed = true;
+    }
+
+    const reset = resetDocumentVariableValues(doc);
+    const rTbl = reset.blocks.find((b) => b.type === 'table');
+    if (rTbl && rTbl.type === 'table') {
+      expect(rTbl.rows[1][0].raw).not.toBe('');
+      expect(rTbl.rows[1][2].raw).toBe('');
+      expect(rTbl.rows[1][3].raw).toBe('=B2*C2');
+    }
+
+    const nextVer = instantiateReportFromTemplate(
+      {
+        id: 't_rev',
+        name: 'Controlled C32',
+        className: 'C32',
+        kind: 'report',
+        description: '',
+        tags: [],
+        searchText: '',
+        createdAt: new Date().toISOString(),
+        fixedBlockIds: [],
+        payload: doc,
+      },
+      { clearVariableValues: true, newVersionLabel: 'v2.0' }
+    );
+    const revBlk = nextVer?.blocks.find((b) => b.type === 'revision');
+    expect(revBlk && revBlk.type === 'revision' ? revBlk.entries.length : 0).toBe(2);
+
+    const batchDoc = instantiateBatchDocument(doc, { DocID: 'UNIT-99', Title: 'Turbine #99', Author: 'Alex' }, 0);
+    expect(batchDoc.title).toContain('Turbine #99');
+    const cover = batchDoc.blocks.find((b) => b.type === 'cover');
+    if (cover && cover.type === 'cover') {
+      expect(cover.docId).toBe('UNIT-99');
+      expect(cover.author).toBe('Alex');
+    }
+  });
+});
+
+describe('Vision Table Grid Reconstruction & Free-Move Collision Detection', () => {
+  it('clusters 1D gridline peaks and reconstructs bordered tables with empty cells, multi-line text, checkboxes, and dark header styling', () => {
+    expect(cluster1DLines([10, 11, 12, 50, 51, 120])).toEqual([11, 51, 120]);
+
+    const grid = {
+      colBounds: [
+        [20, 140],
+        [140, 260],
+        [260, 380],
+      ] as [number, number][],
+      rowBounds: [
+        [10, 50],
+        [50, 100],
+        [100, 140],
+      ] as [number, number][],
+      headerBgHex: '#1e3a8a',
+    };
+
+    const tokens = [
+      // Row 0 headers
+      { text: 'Parameter', x0: 30, y0: 22, x1: 90, y1: 36, conf: 95 },
+      { text: 'Status', x0: 170, y0: 22, x1: 210, y1: 36, conf: 95 },
+      { text: 'Limit', x0: 325, y0: 22, x1: 360, y1: 36, conf: 95 },
+      // Row 1 multi-line in col 0, empty col 1, right-aligned number in col 2
+      { text: 'Voltage', x0: 30, y0: 58, x1: 75, y1: 70, conf: 94 },
+      { text: 'Tolerance', x0: 30, y0: 76, x1: 85, y1: 88, conf: 94 },
+      { text: '24.5', x0: 342, y0: 64, x1: 368, y1: 76, conf: 96 },
+      // Row 2 with checkbox
+      { text: 'Insulation', x0: 30, y0: 112, x1: 90, y1: 124, conf: 95 },
+      { text: '✓', x0: 192, y0: 112, x1: 206, y1: 126, conf: 98 },
+      { text: '100', x0: 345, y0: 112, x1: 368, y1: 124, conf: 96 },
+    ];
+
+    const table = buildTableFromVisionGrid(tokens, grid, 'Vision Scanned Spec');
+    expect(table.caption).toBe('Vision Scanned Spec');
+    expect(table.rows.length).toBe(3);
+    expect(table.rows[0][0].raw).toBe('Parameter');
+    expect(table.rows[0][0].bgColor).toBe('#1e3a8a');
+    expect(table.rows[0][0].color).toBe('#ffffff');
+    expect(table.rows[1][0].raw).toBe('Voltage\nTolerance');
+    expect(table.rows[1][1].raw).toBe('');
+    expect(table.rows[2][1].kind).toBe('checkbox');
+    expect(table.rows[2][1].checkState).toBe('checked');
+    expect(table.rows[1][2].align).toBe('right');
+    const widthSum = table.colWidths.reduce((a, b) => a + b, 0);
+    expect(Math.abs(widthSum - 100)).toBeLessThan(0.5);
+  });
+
+  it('detects out-of-bounds free-move offsets for tables as well as textboxes/images/stamps', () => {
+    const doc = createStandardReportDocument();
+    const tbl = createTableBlock(2, 2);
+    tbl.freePosition = true;
+    tbl.offsetX = -150;
+    doc.blocks.push(tbl);
+    const warnings = detectFreeMoveCollisions(
+      doc.blocks,
+      doc.pageSetup.headerFooter,
+      getPageGeometryPx(doc.pageSetup)
+    );
+    expect(warnings.some((w) => w.includes('Free-moved table offset'))).toBe(true);
+  });
+});
