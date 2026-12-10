@@ -10,6 +10,7 @@
     "build:html": "tsc -b && vite build --config vite.singlefile.config.ts && node -e \"const fs=require('fs');fs.writeFileSync('ReportForge.html',fs.readFileSync('standalone/index.html'))\"",
     "electron:start": "npm run build && electron .",
     "build:exe": "npm run build && electron-builder --win portable --x64 && node -e \"const fs=require('fs');fs.writeFileSync('ReportForge.exe',fs.readFileSync('release/ReportForge.exe'))\"",
+    "build:installer": "npm run build && electron-builder --win nsis --x64 && node -e \"const fs=require('fs');fs.writeFileSync('ReportForge-Setup.exe',fs.readFileSync('release/ReportForge-Setup.exe'))\"",
     "test": "vitest run",
     "lint": "oxlint",
     "preview": "vite preview"
@@ -34,12 +35,36 @@
           "arch": [
             "x64"
           ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "build/icon.ico"
     },
+    "fileAssociations": [
+      {
+        "ext": "rfg",
+        "name": "ReportForge Document",
+        "description": "ReportForge Studio Native Report File"
+      }
+    ],
     "portable": {
       "artifactName": "ReportForge.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ReportForge Studio",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "artifactName": "ReportForge-Setup.exe"
     }
   },
   "dependencies": {
