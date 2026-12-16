@@ -1,5 +1,5 @@
 import React from 'react';
-import { Plus, Trash2, Upload } from 'lucide-react';
+import { Lock, Plus, RefreshCw, Trash2, Unlock, Upload } from 'lucide-react';
 import type {
   ChecklistBlock,
   CoverBlock,
@@ -41,6 +41,11 @@ interface BlockRendererProps {
     rowEnd?: number;
     repeatHeader?: boolean;
   };
+  tocSlice?: {
+    entryStart?: number;
+    entryEnd?: number;
+    showTitle?: boolean;
+  };
   isMeasurement?: boolean;
   isFormulaBarSelecting?: boolean;
   activeFormulaPreview?: string;
@@ -74,6 +79,7 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
   onSplitParagraph,
   onBackspaceEmptyBlock,
   tableSlice,
+  tocSlice,
   isMeasurement = false,
   isFormulaBarSelecting = false,
   activeFormulaPreview = '',
@@ -328,40 +334,108 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
     }
 
     case 'toc': {
-      const visibleEntries = tocEntries.filter((e) => e.level <= block.maxLevel);
+      const resolvedEntries =
+        block.locked && block.frozenEntries
+          ? block.frozenEntries
+          : block.autoUpdate === false
+          ? tocEntries
+          : tocEntries.filter((e) => e.level <= block.maxLevel);
+      const startIdx = tocSlice?.entryStart ?? 0;
+      const endIdx = tocSlice?.entryEnd ?? resolvedEntries.length;
+      const slicedEntries = resolvedEntries.slice(startIdx, endIdx);
+      const showTitle = tocSlice?.showTitle !== false;
+      const isAuto = block.autoUpdate !== false;
+      const isLocked = Boolean(block.locked);
+
       return (
         <div
           className="toc-block"
-          style={{ fontFamily: defaults.fontFamily }}
+          data-toc-block-id={block.id}
+          style={{
+            fontFamily: defaults.fontFamily,
+            borderColor: isLocked ? '#f59e0b' : undefined,
+          }}
           onClick={() => onFocusBlock(block.id)}
         >
-          <div className="toc-title" style={{ borderBottomColor: defaults.accentColor }}>
-            {isMeasurement ? (
-              <span>{block.title}</span>
-            ) : (
-              <input
-                className="cover-editable-input"
-                value={block.title}
-                onChange={(e) => onUpdateBlock({ ...block, title: e.target.value })}
-                style={{ fontWeight: 700, fontSize: '13pt', color: defaults.headingColor }}
-              />
-            )}
-            {!isMeasurement && (
-              <span className="no-print" style={{ fontSize: 10, fontWeight: 600, color: '#64748b', whiteSpace: 'nowrap' }}>
-                Auto-updated ({visibleEntries.length} headings)
-              </span>
-            )}
-          </div>
+          {showTitle && (
+            <div className="toc-title" data-toc-title style={{ borderBottomColor: defaults.accentColor, flexWrap: 'wrap', gap: 6 }}>
+              {isMeasurement || isLocked ? (
+                <span style={{ fontWeight: 700, fontSize: '13pt', color: defaults.headingColor }}>
+                  {block.title}
+                </span>
+              ) : (
+                <input
+                  className="cover-editable-input"
+                  value={block.title}
+                  onChange={(e) => onUpdateBlock({ ...block, title: e.target.value })}
+                  style={{ fontWeight: 700, fontSize: '13pt', color: defaults.headingColor, flex: 1, minWidth: 160 }}
+                />
+              )}
+              {!isMeasurement && (
+                <div className="no-print" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className={`tool-btn ${isLocked ? 'active' : ''}`}
+                    style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                    title={isLocked ? 'Unlock Index to allow edits/updates' : 'Lock Index page (freeze current entries)'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!isLocked) {
+                        onUpdateBlock({ ...block, locked: true, frozenEntries: resolvedEntries });
+                      } else {
+                        onUpdateBlock({ ...block, locked: false, frozenEntries: undefined });
+                      }
+                    }}
+                  >
+                    {isLocked ? <Lock size={11} /> : <Unlock size={11} />}
+                    {isLocked ? 'Locked' : 'Lock Index'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`tool-btn ${!isAuto ? 'active' : ''}`}
+                    style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                    disabled={isLocked}
+                    title={
+                      isAuto
+                        ? 'Auto-Update ON (tracks all headings). Click to switch to Manual mode to pick headings via right-click.'
+                        : 'Manual Index Mode (use right-click on any heading to Add/Remove). Click to restore Auto-Update.'
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isAuto) {
+                        onUpdateBlock({
+                          ...block,
+                          autoUpdate: false,
+                          manualBlockIds:
+                            block.manualBlockIds && block.manualBlockIds.length > 0
+                              ? block.manualBlockIds
+                              : resolvedEntries.map((ent) => ent.blockId),
+                        });
+                      } else {
+                        onUpdateBlock({ ...block, autoUpdate: true });
+                      }
+                    }}
+                  >
+                    <RefreshCw size={11} />
+                    {isAuto ? `Auto (${resolvedEntries.length})` : `Manual (${resolvedEntries.length})`}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
-          {visibleEntries.length === 0 ? (
+          {slicedEntries.length === 0 ? (
             <div style={{ fontSize: '10pt', color: '#64748b', fontStyle: 'italic' }}>
-              Add Heading 1 / Heading 2 / Heading 3 blocks to populate the automatic index.
+              {isAuto
+                ? 'Add Heading 1 / Heading 2 / Heading 3 blocks to populate the automatic index.'
+                : 'Manual Index Mode: Right-click any Heading / Subheading in your report and choose "Add to Index (TOC)".'}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              {visibleEntries.map((entry) => (
+              {slicedEntries.map((entry, idx) => (
                 <div
-                  key={entry.blockId}
+                  key={`${entry.blockId}_${startIdx + idx}`}
+                  data-toc-entry-index={startIdx + idx}
                   className="toc-row"
                   onClick={(e) => {
                     e.stopPropagation();

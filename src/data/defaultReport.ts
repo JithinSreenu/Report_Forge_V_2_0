@@ -32,6 +32,7 @@ export const DEFAULT_PAGE_SETUP: PageSetup = {
     position: 'footer-right',
     prefix: '',
     suffix: '',
+    excludeIndexPages: true,
   },
   headerFooter: {
     headerEnabled: true,

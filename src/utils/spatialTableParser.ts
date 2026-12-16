@@ -7,6 +7,9 @@ export interface SpatialToken {
   x1: number;
   y0: number;
   y1: number;
+  fontSize?: number;
+  isBold?: boolean;
+  conf?: number;
 }
 
 interface PhraseSpan {
@@ -15,11 +18,15 @@ interface PhraseSpan {
   x1: number;
   y0: number;
   y1: number;
+  fontSize?: number;
+  isBold?: boolean;
 }
 
 interface VisualRow {
   yMid: number;
   height: number;
+  fontSize: number;
+  isBold: boolean;
   spans: PhraseSpan[];
 }
 
@@ -88,16 +95,19 @@ export function parseTesseractTsvToTokens(tsv: string): SpatialToken[] {
     const top = Number(parts[7]);
     const width = Number(parts[8]);
     const height = Number(parts[9]);
+    const conf = Number(parts[10]);
     const text = parts.slice(11).join('\t').trim();
     if (!text) continue;
     // Ignore spurious isolated pipe/underscore gridline artifacts from table borders
-    if (/^[|_—\-~`]+$/.test(text) && width < 4) continue;
+    if (/^[|_—\-~`]+$/.test(text) && width < 6) continue;
     tokens.push({
       text: text.replace(/^[|]+|[|]+$/g, '').trim(),
       x0: left,
       x1: left + Math.max(1, width),
       y0: top,
       y1: top + Math.max(1, height),
+      fontSize: height,
+      conf: Number.isFinite(conf) ? conf : undefined,
     });
   }
   return tokens.filter((t) => t.text.length > 0);
@@ -146,12 +156,16 @@ function clusterTokensIntoRows(tokens: SpatialToken[]): VisualRow[] {
           prev.x1 = Math.max(prev.x1, item.x1);
           prev.y0 = Math.min(prev.y0, item.y0);
           prev.y1 = Math.max(prev.y1, item.y1);
+          prev.fontSize = Math.max(prev.fontSize ?? 0, item.fontSize ?? 0);
+          prev.isBold = Boolean(prev.isBold && item.isBold);
         } else {
           spans.push({ ...item });
         }
       }
       const maxH = Math.max(...items.map((it) => it.y1 - it.y0), medianH);
-      return { yMid: g.yMid, height: maxH, spans };
+      const maxFont = Math.max(...items.map((it) => it.fontSize ?? it.y1 - it.y0), medianH);
+      const rowBold = items.length > 0 && items.every((it) => Boolean(it.isBold));
+      return { yMid: g.yMid, height: maxH, fontSize: maxFont, isBold: rowBold, spans };
     });
 }
 
@@ -230,6 +244,9 @@ export function reconstructBlocksFromSpatialTokens(
     return [tbl];
   }
 
+  const sortedSizes = visualRows.map((r) => r.fontSize).sort((a, b) => a - b);
+  const medianFontSize = sortedSizes[Math.floor(sortedSizes.length / 2)] || 12;
+
   const blocks: DocBlock[] = [];
   let i = 0;
 
@@ -244,7 +261,7 @@ export function reconstructBlocksFromSpatialTokens(
         const nextRow = visualRows[j];
         const gapY = nextRow.yMid - visualRows[j - 1].yMid;
         const avgH = Math.max(12, visualRows[j - 1].height);
-        if (gapY > avgH * 3.2) break;
+        if (gapY > avgH * 3.4) break;
         if (nextRow.spans.length >= 2) {
           tableGroup.push(nextRow);
           j++;
@@ -258,7 +275,9 @@ export function reconstructBlocksFromSpatialTokens(
       }
 
       if (tableGroup.length >= 2) {
-        blocks.push(buildTableFromRows(tableGroup));
+        const tbl = buildTableFromRows(tableGroup);
+        tbl.keepOnSinglePage = true;
+        blocks.push(tbl);
         i = j;
         continue;
       }
@@ -270,16 +289,26 @@ export function reconstructBlocksFromSpatialTokens(
       continue;
     }
 
-    // Check likely heading line
-    const isShortTitle = lineText.length <= 80 && !lineText.endsWith('.');
+    // Check likely heading line using font size, bold styling, numbering, or ALL CAPS
+    const isShortTitle = lineText.length <= 95 && !lineText.endsWith('.') && !lineText.endsWith(',');
     const isNumbered = /^(\d+(?:\.\d+){0,2})[.)]?\s+[A-Z]/.test(lineText);
     const isAllCaps = lineText.length >= 4 && /[A-Z]{3}/.test(lineText) && lineText === lineText.toUpperCase();
+    const isLargerFont = row.fontSize >= medianFontSize * 1.18;
+    const isStandaloneBoldTitle = row.isBold && lineText.length <= 75;
 
-    if (isShortTitle && (isNumbered || isAllCaps)) {
+    if (isShortTitle && (isLargerFont || isNumbered || isAllCaps || isStandaloneBoldTitle)) {
+      let level: 1 | 2 | 3 = 2;
+      if (row.fontSize >= medianFontSize * 1.45 || (isNumbered && !lineText.includes('.'))) {
+        level = 1;
+      } else if (isNumbered && lineText.split('.').length >= 3) {
+        level = 3;
+      } else if (isAllCaps && !isNumbered) {
+        level = 1;
+      }
       blocks.push({
         id: nextId('h'),
         type: 'heading',
-        level: isNumbered && lineText.includes('.') ? 2 : 1,
+        level,
         html: escapeHtmlBasic(lineText),
         align: 'left',
       });

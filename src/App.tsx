@@ -43,7 +43,16 @@ import { RibbonToolbar, type RibbonTab } from './components/RibbonToolbar';
 import type { ActiveCellSelection } from './components/TableBlockView';
 import { TemplateLibraryModal } from './components/TemplateLibraryModal';
 import { createStandardReportDocument, DEFAULT_PAGE_SETUP, DEFAULT_REPORT_SETTINGS } from './data/defaultReport';
-import type { CheckState, DocBlock, ParagraphBlock, ReportDocument, TableBlock, WatermarkConfig } from './types/document';
+import type {
+  CheckState,
+  DocBlock,
+  ParagraphBlock,
+  ReportDocument,
+  TableBlock,
+  TocBlock,
+  TocEntry,
+  WatermarkConfig,
+} from './types/document';
 import {
   exportCsvTables,
   exportExcelWorkbook,
@@ -62,6 +71,8 @@ import {
   detectFreeMoveCollisions,
   getPageDimensionsMm,
   getPageGeometryPx,
+  getTocEntriesForBlock,
+  getTocPhysicalPages,
   paginateBlocks,
   shouldRenderHeaderFooterBand,
   stripHtmlToText,
@@ -148,8 +159,21 @@ export function App() {
   const [showFormulaHelp, setShowFormulaHelp] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showDocImport, setShowDocImport] = useState(false);
+  const [externalImportFile, setExternalImportFile] = useState<File | null>(null);
   const [showBatchGenerator, setShowBatchGenerator] = useState(false);
   const [highlightFixedVar, setHighlightFixedVar] = useState(false);
+  const [blockContextMenu, setBlockContextMenu] = useState<{ x: number; y: number; blockId: string } | null>(null);
+  const [copiedFormat, setCopiedFormat] = useState<{
+    fontFamily?: string;
+    fontSize?: number;
+    color?: string;
+    bgColor?: string;
+    bold?: boolean;
+    italic?: boolean;
+    underline?: boolean;
+    align?: 'left' | 'center' | 'right' | 'justify';
+  } | null>(null);
+  const blockMenuRef = useRef<HTMLDivElement>(null);
   const [templateLibState, setTemplateLibState] = useState<{
     open: boolean;
     mode: 'browse' | 'save-table' | 'save-report';
@@ -200,7 +224,39 @@ export function App() {
     });
   }, []);
 
-  // Electron OS .rfg double-click opener hook
+  const openAnyExternalFile = useCallback(
+    (file: File) => {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.rfg') || lower.endsWith('.json') || lower.endsWith('.rgen.json')) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const parsed = JSON.parse(String(reader.result)) as
+              | ReportDocument
+              | { format?: string; document?: ReportDocument };
+            const candidate =
+              'document' in parsed && parsed.document ? parsed.document : (parsed as ReportDocument);
+            if (candidate && Array.isArray(candidate.blocks)) {
+              commitDoc(() => candidate);
+              setActiveBlockId(null);
+              setActiveCell(null);
+            } else {
+              window.alert('Invalid .rfg or .rgen.json report file.');
+            }
+          } catch {
+            window.alert('Invalid .rfg or .rgen.json report file.');
+          }
+        };
+        reader.readAsText(file);
+        return;
+      }
+      setExternalImportFile(file);
+      setShowDocImport(true);
+    },
+    [commitDoc]
+  );
+
+  // Electron OS Open With hooks (.rfg and external PDF/Word/Excel/Image files)
   useEffect(() => {
     window.rfgDesktop?.onOpenedFile?.(({ content }) => {
       try {
@@ -213,7 +269,37 @@ export function App() {
         // ignore invalid file
       }
     });
-  }, [commitDoc]);
+    window.rfgDesktop?.onOpenedExternalFile?.(({ fileName, base64 }) => {
+      try {
+        const binStr = atob(base64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const f = new File([bytes], fileName);
+        openAnyExternalFile(f);
+      } catch {
+        // ignore invalid external payload
+      }
+    });
+  }, [commitDoc, openAnyExternalFile]);
+
+  // Close universal block right-click context menu on outside click or Escape
+  useEffect(() => {
+    if (!blockContextMenu) return;
+    const onOutside = (e: MouseEvent) => {
+      if (blockMenuRef.current && !blockMenuRef.current.contains(e.target as Node)) {
+        setBlockContextMenu(null);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBlockContextMenu(null);
+    };
+    window.addEventListener('mousedown', onOutside, true);
+    window.addEventListener('keydown', onEsc, true);
+    return () => {
+      window.removeEventListener('mousedown', onOutside, true);
+      window.removeEventListener('keydown', onEsc, true);
+    };
+  }, [blockContextMenu]);
 
   // Auto-save theme preference
   useEffect(() => {
@@ -243,13 +329,14 @@ export function App() {
     [doc.pageSetup.customSizeMm, doc.pageSetup.orientation, doc.pageSetup.size]
   );
 
-  // Measure blocks accurately in hidden offscreen sandbox
+  // Measure blocks cleanly (including Table rows & multi-page TOC Index rows)
   const measureAllBlocks = useCallback(() => {
     const container = measureRef.current;
     if (!container) return;
 
     const heights: Record<string, number> = {};
     const tables: Record<string, { captionHeight: number; headerHeight: number; rowHeights: number[] }> = {};
+    const tocs: Record<string, { titleHeight: number; rowHeights: number[] }> = {};
 
     const items = container.querySelectorAll<HTMLElement>('[data-measure-block-id]');
     items.forEach((el) => {
@@ -269,6 +356,18 @@ export function App() {
         const headerHeight = rowHeights[0] ?? 32;
         tables[id] = { captionHeight, headerHeight, rowHeights };
       }
+
+      const tocWrap = el.querySelector<HTMLElement>('[data-toc-block-id]');
+      if (tocWrap) {
+        const titleEl = tocWrap.querySelector<HTMLElement>('[data-toc-title]');
+        const titleHeight = titleEl ? Math.ceil(titleEl.getBoundingClientRect().height) + 10 : 36;
+        const rowEls = tocWrap.querySelectorAll<HTMLElement>('[data-toc-entry-index]');
+        const rowHeights: number[] = [];
+        rowEls.forEach((rowEl) => {
+          rowHeights.push(Math.ceil(rowEl.getBoundingClientRect().height) + 2);
+        });
+        tocs[id] = { titleHeight, rowHeights };
+      }
     });
 
     setMeasurements((prev) => {
@@ -276,11 +375,16 @@ export function App() {
       const nextKeys = Object.keys(heights);
       if (
         prevKeys.length === nextKeys.length &&
-        nextKeys.every((k) => prev.heights[k] === heights[k] && JSON.stringify(prev.tables[k]) === JSON.stringify(tables[k]))
+        nextKeys.every(
+          (k) =>
+            prev.heights[k] === heights[k] &&
+            JSON.stringify(prev.tables[k]) === JSON.stringify(tables[k]) &&
+            JSON.stringify(prev.tocs?.[k]) === JSON.stringify(tocs[k])
+        )
       ) {
         return prev;
       }
-      return { heights, tables };
+      return { heights, tables, tocs };
     });
   }, []);
 
@@ -303,15 +407,47 @@ export function App() {
     [doc.blocks, geometry.contentHeightPx, measurements]
   );
 
+  const tocPhysicalPages = useMemo(
+    () => getTocPhysicalPages(pages, doc.blocks),
+    [doc.blocks, pages]
+  );
+
   const headingNumbers = useMemo(
     () => computeHeadingNumbers(doc.blocks, doc.defaults.autoNumberHeadings),
     [doc.blocks, doc.defaults.autoNumberHeadings]
   );
 
-  const tocEntries = useMemo(
-    () => computeTocEntries(doc.blocks, pages, doc.defaults, doc.pageSetup.pageNumbers, 3),
-    [doc.blocks, doc.defaults, doc.pageSetup.pageNumbers, pages]
-  );
+  const resolvedTocMap = useMemo(() => {
+    const map: Record<string, TocEntry[]> = {};
+    for (const b of doc.blocks) {
+      if (b.type === 'toc') {
+        map[b.id] = getTocEntriesForBlock(
+          b as TocBlock,
+          doc.blocks,
+          pages,
+          doc.defaults,
+          doc.pageSetup.pageNumbers,
+          tocPhysicalPages
+        );
+      }
+    }
+    return map;
+  }, [doc.blocks, doc.defaults, doc.pageSetup.pageNumbers, pages, tocPhysicalPages]);
+
+  const tocEntries = useMemo(() => {
+    const firstToc = doc.blocks.find((b) => b.type === 'toc');
+    if (firstToc && resolvedTocMap[firstToc.id]) {
+      return resolvedTocMap[firstToc.id];
+    }
+    return computeTocEntries(
+      doc.blocks,
+      pages,
+      doc.defaults,
+      doc.pageSetup.pageNumbers,
+      3,
+      tocPhysicalPages
+    );
+  }, [doc.blocks, doc.defaults, doc.pageSetup.pageNumbers, pages, resolvedTocMap, tocPhysicalPages]);
 
   const paragraphNumbers = useMemo(() => {
     const map: Record<string, number> = {};
@@ -1060,28 +1196,139 @@ export function App() {
   const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(String(reader.result)) as
-          | ReportDocument
-          | { format?: string; document?: ReportDocument };
-        const candidate =
-          'document' in parsed && parsed.document ? parsed.document : (parsed as ReportDocument);
-        if (candidate && Array.isArray(candidate.blocks)) {
-          commitDoc(() => candidate);
-          setActiveBlockId(null);
-          setActiveCell(null);
-        } else {
-          window.alert('Invalid .rfg or .rgen.json report file.');
-        }
-      } catch {
-        window.alert('Invalid .rfg or .rgen.json report file.');
-      }
-    };
-    reader.readAsText(file);
+    openAnyExternalFile(file);
     e.target.value = '';
   };
+
+  const triggerOpenExternalFile = async () => {
+    if (window.rfgDesktop?.openExternalFileDialog) {
+      const res = await window.rfgDesktop.openExternalFileDialog();
+      if (res) {
+        const lower = res.fileName.toLowerCase();
+        const binStr = atob(res.base64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const fileObj = new File([bytes], res.fileName);
+        if (lower.endsWith('.rfg') || lower.endsWith('.json') || lower.endsWith('.rgen.json')) {
+          openAnyExternalFile(fileObj);
+        } else {
+          setExternalImportFile(fileObj);
+          setShowDocImport(true);
+        }
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const toggleBlockInManualIndex = useCallback(
+    (blockId: string) => {
+      const tocBlk = doc.blocks.find((b) => b.type === 'toc') as TocBlock | undefined;
+      if (!tocBlk) {
+        commitDoc((prev) => {
+          const newToc: TocBlock = {
+            id: nextId('toc'),
+            type: 'toc',
+            title: 'Table of Contents (Index)',
+            maxLevel: 3,
+            showPageNumbers: true,
+            dotLeader: true,
+            autoUpdate: false,
+            locked: false,
+            manualBlockIds: [blockId],
+          };
+          const coverIdx = prev.blocks.findIndex((b) => b.type === 'cover');
+          const copy = [...prev.blocks];
+          copy.splice(coverIdx >= 0 ? coverIdx + 1 : 0, 0, newToc);
+          return { ...prev, blocks: copy };
+        });
+        return;
+      }
+      if (tocBlk.locked) {
+        window.alert('Index page is locked. Unlock the Index block first to add or remove items.');
+        return;
+      }
+      const curList =
+        tocBlk.autoUpdate === false
+          ? tocBlk.manualBlockIds ?? []
+          : tocEntries.map((ent) => ent.blockId);
+      const exists = curList.includes(blockId);
+      const nextList = exists ? curList.filter((id) => id !== blockId) : [...curList, blockId];
+      updateBlock({
+        ...tocBlk,
+        autoUpdate: false,
+        manualBlockIds: nextList,
+      });
+    },
+    [commitDoc, doc.blocks, tocEntries, updateBlock]
+  );
+
+  const captureFormatFromActive = useCallback(() => {
+    if (copiedFormat) {
+      setCopiedFormat(null);
+      return;
+    }
+    if (activeTable && activeCell && activeCell.blockId === activeTable.id) {
+      const c = activeTable.rows[activeCell.row]?.[activeCell.col];
+      if (c) {
+        setCopiedFormat({
+          fontFamily: c.fontFamily,
+          fontSize: c.fontSize ?? doc.defaults.tableBodyFontSize,
+          color: c.color,
+          bgColor: c.bgColor,
+          bold: c.bold,
+          italic: c.italic,
+          underline: c.underline,
+          align: c.align,
+        });
+      }
+      return;
+    }
+    if (activeBlock && (activeBlock.type === 'paragraph' || activeBlock.type === 'heading')) {
+      setCopiedFormat({
+        fontFamily: activeBlock.fontFamily,
+        fontSize: activeBlock.fontSize ?? doc.defaults.baseFontSize,
+        color: activeBlock.color,
+        align: activeBlock.align,
+      });
+    } else if (activeBlock?.type === 'textbox') {
+      setCopiedFormat({
+        fontFamily: activeBlock.fontFamily,
+        fontSize: activeBlock.fontSize ?? doc.defaults.baseFontSize,
+        color: activeBlock.textColor,
+        bgColor: activeBlock.bgColor,
+        align: activeBlock.align,
+      });
+    }
+  }, [activeBlock, activeCell, activeTable, copiedFormat, doc.defaults.baseFontSize, doc.defaults.tableBodyFontSize]);
+
+  const applyCopiedFormatToBlock = useCallback(
+    (blockId: string) => {
+      if (!copiedFormat) return;
+      const target = doc.blocks.find((b) => b.id === blockId);
+      if (!target) return;
+      if (target.type === 'paragraph' || target.type === 'heading') {
+        updateBlock({
+          ...target,
+          fontFamily: copiedFormat.fontFamily ?? target.fontFamily,
+          fontSize: copiedFormat.fontSize ?? target.fontSize,
+          color: copiedFormat.color ?? target.color,
+          align: copiedFormat.align ?? target.align,
+        });
+      } else if (target.type === 'textbox') {
+        updateBlock({
+          ...target,
+          fontFamily: copiedFormat.fontFamily ?? target.fontFamily,
+          fontSize: copiedFormat.fontSize ?? target.fontSize,
+          textColor: copiedFormat.color ?? target.textColor,
+          bgColor: copiedFormat.bgColor ?? target.bgColor,
+          align: copiedFormat.align ?? target.align,
+        });
+      }
+      setCopiedFormat(null);
+    },
+    [copiedFormat, doc.blocks, updateBlock]
+  );
 
   const activeWatermark: WatermarkConfig =
     doc.pageSetup.watermark ?? DEFAULT_PAGE_SETUP.watermark!;
@@ -1119,8 +1366,10 @@ export function App() {
           onClick: () => setTemplateLibState({ open: true, mode: 'save-report', table: null }),
         },
         {
-          label: 'Open Report (.rfg / .json)...',
-          onClick: () => fileInputRef.current?.click(),
+          label: 'Open / Open With External File (.rfg, PDF, Word, Excel, Image)...',
+          onClick: () => {
+            void triggerOpenExternalFile();
+          },
         },
         {
           label: 'Upload & Convert Document / Offline OCR...',
@@ -1706,8 +1955,8 @@ export function App() {
           <button type="button" className="top-btn" onClick={() => setShowFindReplace(true)} title="Find & Replace (Ctrl+F)">
             <Search size={14} /> Find
           </button>
-          <button type="button" className="top-btn" onClick={() => fileInputRef.current?.click()} title="Open .rfg or .rgen.json">
-            <FolderOpen size={14} /> Open
+          <button type="button" className="top-btn" onClick={() => void triggerOpenExternalFile()} title="Open .rfg or Open With External PDF / Word / Excel / Image">
+            <FolderOpen size={14} /> Open / With
           </button>
           <button
             type="button"
@@ -1717,7 +1966,13 @@ export function App() {
           >
             <ScanText size={14} /> Upload / OCR
           </button>
-          <input ref={fileInputRef} type="file" accept=".rfg,.json,.rgen.json" hidden onChange={handleImportJson} />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".rfg,.json,.rgen.json,.pdf,.docx,.xlsx,.xls,.csv,.tsv,.png,.jpg,.jpeg,.webp,.txt,.md,.html"
+            hidden
+            onChange={handleImportJson}
+          />
           <button type="button" className="top-btn" onClick={() => exportNativeRfg(doc)} title="Save Native ReportForge File (.rfg) (Ctrl+S)">
             <FileCode2 size={14} /> Save .RFG
           </button>
@@ -1799,6 +2054,8 @@ export function App() {
           }}
           swapPendingCell={swapPendingCell}
           onSetSwapPendingCell={setSwapPendingCell}
+          formatPainterActive={Boolean(copiedFormat)}
+          onToggleFormatPainter={captureFormatFromActive}
           onInsertFormulaSnippet={(fnPrefix) => {
             if (!activeTable || !activeCell) return;
             const autoRange = detectAutoRange(activeTable.rows, activeCell.row, activeCell.col);
@@ -1911,7 +2168,8 @@ export function App() {
                   const num = computePageNumberLabel(
                     p.physicalPage,
                     pages.length,
-                    doc.pageSetup.pageNumbers
+                    doc.pageSetup.pageNumbers,
+                    tocPhysicalPages
                   );
                   return (
                     <button
@@ -1937,9 +2195,22 @@ export function App() {
           </div>
         )}
 
-        {/* Paginated Report Canvas (supports direct Ctrl+V screenshot/image paste!) */}
+        {/* Paginated Report Canvas (supports direct Ctrl+V screenshot paste & external file drop!) */}
         <main
           className={`canvas-scroll ${showMarginGuides ? 'margin-guides' : ''}`}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+            }
+          }}
+          onDrop={(e) => {
+            const droppedFile = e.dataTransfer?.files?.[0];
+            if (droppedFile) {
+              e.preventDefault();
+              openAnyExternalFile(droppedFile);
+            }
+          }}
           onPaste={(e) => {
             const target = e.target as HTMLElement;
             if (
@@ -1983,7 +2254,8 @@ export function App() {
               const pageNumLabel = computePageNumberLabel(
                 page.physicalPage,
                 totalPages,
-                doc.pageSetup.pageNumbers
+                doc.pageSetup.pageNumbers,
+                tocPhysicalPages
               );
               const hf = doc.pageSetup.headerFooter;
               const pnPos = doc.pageSetup.pageNumbers.position;
@@ -2389,7 +2661,28 @@ export function App() {
                           className={`doc-block-wrap ${isActive ? 'active-block' : ''} ${
                             isDragTop ? 'drag-over-top' : ''
                           } ${isDragBottom ? 'drag-over-bottom' : ''}`}
-                          onClick={() => setActiveBlockId(block.id)}
+                          onClick={() => {
+                            if (copiedFormat && block.type !== 'table') {
+                              applyCopiedFormatToBlock(block.id);
+                            } else {
+                              setActiveBlockId(block.id);
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            if (block.type === 'table' && (e.target as HTMLElement).closest('td, th')) {
+                              return; // cell-level menu handles cells
+                            }
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setActiveBlockId(block.id);
+                            const vw = window.innerWidth;
+                            const vh = window.innerHeight;
+                            setBlockContextMenu({
+                              x: Math.min(vw - 245, Math.max(8, e.clientX)),
+                              y: Math.min(vh - 380, Math.max(8, e.clientY)),
+                              blockId: block.id,
+                            });
+                          }}
                           onDragOver={(e) => {
                             if (!draggingBlockId || draggingBlockId === block.id) return;
                             e.preventDefault();
@@ -2506,11 +2799,50 @@ export function App() {
                               defaults={doc.defaults}
                               headingNumber={headingNumbers[block.id]}
                               paragraphNumber={paragraphNumbers[block.id]}
-                              tocEntries={tocEntries}
+                              tocEntries={block.type === 'toc' ? (resolvedTocMap[block.id] ?? tocEntries) : tocEntries}
+                              tocSlice={
+                                slice.tocEntryStart !== undefined
+                                  ? {
+                                      entryStart: slice.tocEntryStart,
+                                      entryEnd: slice.tocEntryEnd,
+                                      showTitle: slice.tocShowTitle,
+                                    }
+                                  : undefined
+                              }
                               activeBlockId={activeBlockId}
                               activeCell={activeCell}
                               selectedRange={selectedRange}
                               onSelectCell={(sel) => {
+                                if (copiedFormat) {
+                                  const tbl = doc.blocks.find((b) => b.id === sel.blockId && b.type === 'table') as TableBlock | undefined;
+                                  if (tbl) {
+                                    const nextRows = tbl.rows.map((r, ri) =>
+                                      ri === sel.row
+                                        ? r.map((c, ci) =>
+                                            ci === sel.col
+                                              ? {
+                                                  ...c,
+                                                  fontFamily: copiedFormat.fontFamily ?? c.fontFamily,
+                                                  fontSize: copiedFormat.fontSize ?? c.fontSize,
+                                                  color: copiedFormat.color ?? c.color,
+                                                  bgColor: copiedFormat.bgColor ?? c.bgColor,
+                                                  bold: copiedFormat.bold ?? c.bold,
+                                                  italic: copiedFormat.italic ?? c.italic,
+                                                  underline: copiedFormat.underline ?? c.underline,
+                                                  align:
+                                                    copiedFormat.align === 'justify'
+                                                      ? 'left'
+                                                      : copiedFormat.align ?? c.align,
+                                                }
+                                              : c
+                                          )
+                                        : r
+                                    );
+                                    updateBlock({ ...tbl, rows: nextRows });
+                                  }
+                                  setCopiedFormat(null);
+                                  return;
+                                }
                                 setActiveCell(sel);
                                 const tbl = doc.blocks.find((b) => b.id === sel.blockId) as TableBlock | undefined;
                                 const c = tbl?.rows[sel.row]?.[sel.col];
@@ -2716,7 +3048,7 @@ export function App() {
               defaults={doc.defaults}
               headingNumber={headingNumbers[block.id]}
               paragraphNumber={paragraphNumbers[block.id]}
-              tocEntries={tocEntries}
+              tocEntries={block.type === 'toc' ? (resolvedTocMap[block.id] ?? tocEntries) : tocEntries}
               activeCell={null}
               allTables={allTables}
               onSelectCell={() => {}}
@@ -2816,6 +3148,7 @@ export function App() {
       {showDocImport && (
         <DocumentImportModal
           hasActiveTable={Boolean(activeTable)}
+          initialExternalFile={externalImportFile}
           onInsertIntoActiveTable={(scannedTable) => {
             if (!activeTable) return;
             const startR = activeCell?.blockId === activeTable.id ? activeCell.row : 0;
@@ -2860,7 +3193,10 @@ export function App() {
             });
             setActiveBlockId(imported[0].id);
           }}
-          onClose={() => setShowDocImport(false)}
+          onClose={() => {
+            setShowDocImport(false);
+            setExternalImportFile(null);
+          }}
         />
       )}
       {showBatchGenerator && (
@@ -2890,6 +3226,315 @@ export function App() {
           onClose={() => setTemplateLibState({ open: false, mode: 'browse', table: null })}
         />
       )}
+
+      {/* Universal Right-Click Context Menu for Headings, Paragraphs, Text Boxes, Index (TOC), Figures & All Elements */}
+      {blockContextMenu && (() => {
+        const ctxBlock = doc.blocks.find((b) => b.id === blockContextMenu.blockId);
+        if (!ctxBlock) return null;
+        const primaryToc = doc.blocks.find((b) => b.type === 'toc') as TocBlock | undefined;
+        const inManualIndex = Boolean(primaryToc?.manualBlockIds?.includes(ctxBlock.id));
+        const isTextLike = ctxBlock.type === 'heading' || ctxBlock.type === 'paragraph' || ctxBlock.type === 'textbox';
+
+        return (
+          <div
+            ref={blockMenuRef}
+            className="popover-menu no-print universal-context-menu"
+            style={{
+              position: 'fixed',
+              left: blockContextMenu.x,
+              top: blockContextMenu.y,
+              width: 240,
+              zIndex: 450,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+              maxHeight: '80vh',
+              overflowY: 'auto',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ fontSize: 10.5, fontWeight: 700, color: '#64748b', padding: '2px 6px', textTransform: 'uppercase' }}>
+              {ctxBlock.type} Element Actions
+            </div>
+
+            {isTextLike && (
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 3, padding: '2px 4px' }}>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Bold"
+                    onClick={() => {
+                      applyInlineCommand('bold');
+                      setBlockContextMenu(null);
+                    }}
+                  >
+                    <strong>B</strong>
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Italic"
+                    onClick={() => {
+                      applyInlineCommand('italic');
+                      setBlockContextMenu(null);
+                    }}
+                  >
+                    <em>I</em>
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Font Size +1pt"
+                    onClick={() => {
+                      const cur = ctxBlock.fontSize ?? doc.defaults.baseFontSize;
+                      updateBlock({ ...ctxBlock, fontSize: Math.min(48, cur + 1) });
+                      setBlockContextMenu(null);
+                    }}
+                  >
+                    A+
+                  </button>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Font Size -1pt"
+                    onClick={() => {
+                      const cur = ctxBlock.fontSize ?? doc.defaults.baseFontSize;
+                      updateBlock({ ...ctxBlock, fontSize: Math.max(7, cur - 1) });
+                      setBlockContextMenu(null);
+                    }}
+                  >
+                    A-
+                  </button>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 3, padding: '2px 4px' }}>
+                  {(['left', 'center', 'right'] as const).map((al) => (
+                    <button
+                      key={al}
+                      type="button"
+                      className={`tool-btn ${ctxBlock.align === al ? 'active' : ''}`}
+                      style={{ fontSize: 11 }}
+                      onClick={() => {
+                        updateBlock({ ...ctxBlock, align: al });
+                        setBlockContextMenu(null);
+                      }}
+                    >
+                      {al}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {(ctxBlock.type === 'heading' || ctxBlock.type === 'paragraph') && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 2, padding: '2px 4px' }}>
+                {([1, 2, 3] as const).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    className={`tool-btn ${ctxBlock.type === 'heading' && ctxBlock.level === lvl ? 'active' : ''}`}
+                    style={{ fontSize: 11 }}
+                    onClick={() => {
+                      updateBlock({
+                        id: ctxBlock.id,
+                        type: 'heading',
+                        level: lvl,
+                        html: ctxBlock.html,
+                        align: ctxBlock.align,
+                        fontFamily: ctxBlock.fontFamily,
+                        fontSize: ctxBlock.fontSize,
+                        color: ctxBlock.color,
+                      });
+                      setBlockContextMenu(null);
+                    }}
+                  >
+                    H{lvl}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`tool-btn ${ctxBlock.type === 'paragraph' ? 'active' : ''}`}
+                  style={{ fontSize: 11 }}
+                  onClick={() => {
+                    updateBlock({
+                      id: ctxBlock.id,
+                      type: 'paragraph',
+                      html: ctxBlock.html,
+                      align: ctxBlock.align,
+                      fontFamily: ctxBlock.fontFamily,
+                      fontSize: ctxBlock.fontSize,
+                      color: ctxBlock.color,
+                      listType: 'none',
+                      indent: 0,
+                    });
+                    setBlockContextMenu(null);
+                  }}
+                >
+                  Text
+                </button>
+              </div>
+            )}
+
+            {(ctxBlock.type === 'heading' || ctxBlock.type === 'paragraph' || ctxBlock.type === 'table') && (
+              <button
+                type="button"
+                className="tool-btn"
+                style={{ justifyContent: 'flex-start', fontWeight: 600, color: '#1d4ed8' }}
+                onClick={() => {
+                  toggleBlockInManualIndex(ctxBlock.id);
+                  setBlockContextMenu(null);
+                }}
+              >
+                {primaryToc?.autoUpdate === false && inManualIndex
+                  ? '✓ Remove from Index (TOC)'
+                  : '+ Add Heading / Item to Index (TOC)'}
+              </button>
+            )}
+
+            {ctxBlock.type === 'toc' && (
+              <>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ justifyContent: 'flex-start' }}
+                  onClick={() => {
+                    const toc = ctxBlock as TocBlock;
+                    if (!toc.locked) {
+                      updateBlock({
+                        ...toc,
+                        locked: true,
+                        frozenEntries: resolvedTocMap[toc.id] ?? tocEntries,
+                      });
+                    } else {
+                      updateBlock({ ...toc, locked: false, frozenEntries: undefined });
+                    }
+                    setBlockContextMenu(null);
+                  }}
+                >
+                  {(ctxBlock as TocBlock).locked ? '🔓 Unlock Index Page' : '🔒 Lock Index Page'}
+                </button>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ justifyContent: 'flex-start' }}
+                  disabled={Boolean((ctxBlock as TocBlock).locked)}
+                  onClick={() => {
+                    const toc = ctxBlock as TocBlock;
+                    const isAuto = toc.autoUpdate !== false;
+                    updateBlock({
+                      ...toc,
+                      autoUpdate: !isAuto,
+                      manualBlockIds:
+                        isAuto && (!toc.manualBlockIds || toc.manualBlockIds.length === 0)
+                          ? (resolvedTocMap[toc.id] ?? tocEntries).map((ent) => ent.blockId)
+                          : toc.manualBlockIds,
+                    });
+                    setBlockContextMenu(null);
+                  }}
+                >
+                  {(ctxBlock as TocBlock).autoUpdate !== false
+                    ? 'Switch Index to Manual Mode'
+                    : 'Switch Index to Auto-Update Mode'}
+                </button>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  style={{ justifyContent: 'flex-start' }}
+                  onClick={() => {
+                    insertBlockRelative(ctxBlock.id, 'after', { id: nextId('pb'), type: 'pagebreak' });
+                    setBlockContextMenu(null);
+                  }}
+                >
+                  + Insert Page Break After Index
+                </button>
+              </>
+            )}
+
+            <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                if (copiedFormat) {
+                  applyCopiedFormatToBlock(ctxBlock.id);
+                } else {
+                  setActiveBlockId(ctxBlock.id);
+                  captureFormatFromActive();
+                }
+                setBlockContextMenu(null);
+              }}
+            >
+              {copiedFormat ? '🖌 Apply Copied Format Here' : '🖌 Copy Style (Format Painter)'}
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                copyBlock(ctxBlock.id);
+                setBlockContextMenu(null);
+              }}
+            >
+              Copy Block (Ctrl+Alt+C)
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              disabled={doc.blocks.length <= 1}
+              onClick={() => {
+                cutBlock(ctxBlock.id);
+                setBlockContextMenu(null);
+              }}
+            >
+              Cut Block (Ctrl+Alt+X)
+            </button>
+            {blockClipboard && (
+              <button
+                type="button"
+                className="tool-btn"
+                style={{ justifyContent: 'flex-start', color: '#1d4ed8', fontWeight: 600 }}
+                onClick={() => {
+                  pasteBlockRelative(ctxBlock.id, 'after');
+                  setBlockContextMenu(null);
+                }}
+              >
+                Paste Copied Block Below
+              </button>
+            )}
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                const cur = pages.find((p) => p.slices.some((s) => s.blockId === ctxBlock.id));
+                if (cur && cur.physicalPage < pages.length) {
+                  moveBlockToPhysicalPage(ctxBlock.id, cur.physicalPage + 1);
+                } else {
+                  insertBlockRelative(ctxBlock.id, 'before', { id: nextId('pb'), type: 'pagebreak' });
+                }
+                setBlockContextMenu(null);
+              }}
+            >
+              Move Element to Next Page →
+            </button>
+            <button
+              type="button"
+              className="tool-btn danger"
+              style={{ justifyContent: 'flex-start' }}
+              disabled={doc.blocks.length <= 1}
+              onClick={() => {
+                deleteBlock(ctxBlock.id);
+                setBlockContextMenu(null);
+              }}
+            >
+              Delete Element (Delete)
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }

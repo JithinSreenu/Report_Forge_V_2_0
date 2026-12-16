@@ -611,7 +611,7 @@
   box-shadow: 0 3px 0 0 #2563eb;
 }
 
-/* Between-block quick insert bar (absolutely positioned inside .doc-block-wrap so it adds 0px flex gap!) */
+/* Between-block quick insert bar (anchored so center resize dots remain 100% accessible!) */
 .inline-insert-slot {
   position: absolute;
   left: 0;
@@ -621,14 +621,21 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  pointer-events: none;
 }
 
 .inline-insert-slot.slot-before {
-  top: -12px;
+  top: -13px;
+  pointer-events: auto;
 }
 
 .inline-insert-slot.slot-after {
-  bottom: -12px;
+  bottom: -20px;
+  left: 12px;
+  right: auto;
+  width: 40%;
+  justify-content: flex-start;
+  pointer-events: auto;
 }
 
 .inline-insert-slot::before {
@@ -662,6 +669,7 @@
   transition: opacity 0.12s;
   position: relative;
   z-index: 2;
+  pointer-events: auto;
 }
 
 .inline-insert-slot:hover .inline-insert-pill,
@@ -867,8 +875,7 @@
 
 .report-table td.range-selected-cell,
 .report-table th.range-selected-cell {
-  background-color: rgba(37, 99, 235, 0.13) !important;
-  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.45);
+  box-shadow: inset 0 0 0 999px rgba(59, 130, 246, 0.16), inset 0 0 0 1px rgba(59, 130, 246, 0.65);
 }
 
 .report-table td.selected-cell,
@@ -882,21 +889,21 @@
 .report-table th.formula-ref-cell {
   outline: 2px dashed #0ea5e9;
   outline-offset: -2px;
-  background-color: rgba(14, 165, 233, 0.08) !important;
+  box-shadow: inset 0 0 0 999px rgba(14, 165, 233, 0.12);
 }
 
 .report-table td.formula-drag-cell,
 .report-table th.formula-drag-cell {
   outline: 2px solid #16a34a;
   outline-offset: -2px;
-  background-color: rgba(22, 163, 74, 0.12) !important;
+  box-shadow: inset 0 0 0 999px rgba(22, 163, 74, 0.14);
 }
 
 .report-table td.swap-source-cell,
 .report-table th.swap-source-cell {
   outline: 2px dashed #d97706;
   outline-offset: -2px;
-  background-color: rgba(245, 158, 11, 0.15) !important;
+  box-shadow: inset 0 0 0 999px rgba(245, 158, 11, 0.18);
 }
 
 .formula-autocomplete-menu {
@@ -1576,7 +1583,7 @@
   background: #ffffff;
   border: 2px solid #2563eb;
   border-radius: 2px;
-  z-index: 20;
+  z-index: 35;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
 }
 

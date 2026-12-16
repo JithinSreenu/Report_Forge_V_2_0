@@ -50,6 +50,26 @@
         "ext": "rfg",
         "name": "ReportForge Document",
         "description": "ReportForge Studio Native Report File"
+      },
+      {
+        "ext": "pdf",
+        "name": "PDF Document",
+        "description": "Open with ReportForge Studio"
+      },
+      {
+        "ext": "docx",
+        "name": "Word Document",
+        "description": "Open with ReportForge Studio"
+      },
+      {
+        "ext": "xlsx",
+        "name": "Excel Workbook",
+        "description": "Open with ReportForge Studio"
+      },
+      {
+        "ext": "csv",
+        "name": "CSV Spreadsheet",
+        "description": "Open with ReportForge Studio"
       }
     ],
     "portable": {

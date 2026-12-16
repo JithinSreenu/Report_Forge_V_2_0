@@ -1,4 +1,4 @@
-import { createWorker, type Worker } from 'tesseract.js';
+import { createWorker, PSM, type Worker } from 'tesseract.js';
 import tesseractWorkerCode from 'tesseract.js/dist/worker.min.js?raw';
 import tesseractCoreCode from 'tesseract.js-core/tesseract-core-lstm.wasm.js?raw';
 import engTrainedDataUrl from '@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url';
@@ -7,7 +7,12 @@ import {
   parseTesseractTsvToTokens,
   reconstructBlocksFromSpatialTokens,
 } from './spatialTableParser';
-import { analyzeAndPrepareVisionCanvas, buildTableFromVisionGrid } from './visionTableOcr';
+import {
+  analyzeAndPrepareVisionCanvas,
+  mapTokensToVisionCells,
+  reconstructMixedLayoutWithVisionGrid,
+  renderVisionCellCropCanvas,
+} from './visionTableOcr';
 
 export type OcrProgressCallback = (status: string, progressPct: number) => void;
 
@@ -140,10 +145,12 @@ export async function runOfflineOcrDetailed(
   }
 
   let ocrInput: Blob | HTMLCanvasElement | string = source;
+  let ocrCanvas: HTMLCanvasElement | null = null;
   let visionGrid: ReturnType<typeof analyzeAndPrepareVisionCanvas>['grid'] = null;
 
   if (canvasOrImg) {
     const visionRes = analyzeAndPrepareVisionCanvas(canvasOrImg, enhanceContrast);
+    ocrCanvas = visionRes.ocrCanvas;
     ocrInput = visionRes.ocrCanvas;
     visionGrid = visionRes.grid;
   }
@@ -157,21 +164,88 @@ export async function runOfflineOcrDetailed(
   }
 
   try {
+    await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, user_defined_dpi: '300' });
     const result = await worker.recognize(
       ocrInput,
       {},
       { text: true, tsv: true }
     );
-    const rawText = result.data.text || '';
-    const tsv = result.data.tsv || '';
+    let rawText = result.data.text || '';
+    let tsv = result.data.tsv || '';
     const confidence = result.data.confidence ?? 0;
-    const tokens = tsv ? parseTesseractTsvToTokens(tsv) : [];
+    let tokens = tsv ? parseTesseractTsvToTokens(tsv) : [];
+
+    // Sparse / borderless fallback pass if default segmentation missed items
+    if (!visionGrid && tokens.length < 4 && ocrCanvas) {
+      onProgress?.('Running sparse layout pass for borderless columns...', 78);
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+      const sparseRes = await worker.recognize(ocrInput, {}, { text: true, tsv: true });
+      const sparseTokens = sparseRes.data.tsv ? parseTesseractTsvToTokens(sparseRes.data.tsv) : [];
+      if (sparseTokens.length > tokens.length) {
+        tokens = sparseTokens;
+        tsv = sparseRes.data.tsv || tsv;
+        rawText = sparseRes.data.text || rawText;
+      }
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+    }
 
     let blocks: DocBlock[] = [];
-    if (visionGrid && tokens.length > 0) {
-      // Exact bordered table reconstruction using pixel-detected rows, cols & header styling
-      const tbl = buildTableFromVisionGrid(tokens, visionGrid, caption);
-      blocks = [tbl];
+    if (visionGrid && ocrCanvas) {
+      // Hybrid per-cell crop refinement for missing, header, or low-confidence cells containing ink
+      const { buckets } = mapTokensToVisionCells(tokens, visionGrid);
+      const cellOverrides: Record<string, string> = {};
+      const totalCells = visionGrid.rowBounds.length * visionGrid.colBounds.length;
+      const maxCropRefineCells = 120;
+
+      if (totalCells <= maxCropRefineCells) {
+        const targets: { r: number; c: number }[] = [];
+        for (let r = 0; r < visionGrid.rowBounds.length; r++) {
+          for (let c = 0; c < visionGrid.colBounds.length; c++) {
+            const cellTokens = buckets[r][c];
+            const minConf =
+              cellTokens.length > 0
+                ? Math.min(...cellTokens.map((t) => t.conf ?? 90))
+                : 0;
+            if (cellTokens.length === 0 || minConf < 78) {
+              targets.push({ r, c });
+            }
+          }
+        }
+
+        if (targets.length > 0) {
+          onProgress?.(`Refining ${targets.length} table cell(s) pixel-by-pixel...`, 84);
+          await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
+          for (let idx = 0; idx < targets.length; idx++) {
+            const { r, c } = targets[idx];
+            const crop = renderVisionCellCropCanvas(ocrCanvas, visionGrid, r, c);
+            if (!crop) continue;
+            // Fast ink check: skip truly empty white cells
+            const cCtx = crop.getContext('2d', { willReadFrequently: true });
+            if (cCtx) {
+              const imgData = cCtx.getImageData(0, 0, crop.width, crop.height).data;
+              let darkPixels = 0;
+              for (let p = 0; p < imgData.length; p += 16) {
+                if (imgData[p] < 190) darkPixels++;
+              }
+              if (darkPixels < 3) continue;
+            }
+            const cellRes = await worker.recognize(crop, {}, { text: true });
+            const cleanedCell = (cellRes.data.text || '')
+              .replace(/\r\n/g, '\n')
+              .split('\n')
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .join('\n')
+              .trim();
+            if (cleanedCell) {
+              cellOverrides[`${r}:${c}`] = cleanedCell;
+            }
+          }
+          await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+        }
+      }
+
+      blocks = reconstructMixedLayoutWithVisionGrid(tokens, visionGrid, cellOverrides, caption);
     } else if (tokens.length > 0) {
       blocks = reconstructBlocksFromSpatialTokens(tokens, { forceTable, caption });
     }

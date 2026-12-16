@@ -37,6 +37,7 @@ export interface PageNumberConfig {
   position: PageNumberPosition;
   prefix: string;
   suffix: string;
+  excludeIndexPages?: boolean;
   pageNumberFreeMove?: boolean;
   pageNumberBoxPos?: { x: number; y: number } | null;
 }
@@ -194,6 +195,10 @@ export interface TocBlock {
   maxLevel: 1 | 2 | 3;
   showPageNumbers: boolean;
   dotLeader: boolean;
+  autoUpdate?: boolean;
+  locked?: boolean;
+  manualBlockIds?: string[];
+  frozenEntries?: TocEntry[];
 }
 
 export interface HeadingBlock {
@@ -243,6 +248,7 @@ export interface TableBlock {
   widthPx?: number | null;
   heightPx?: number | null;
   scaleFontOnResize?: boolean;
+  keepOnSinglePage?: boolean;
   align?: CellAlign;
   freePosition?: boolean;
   offsetX?: number;

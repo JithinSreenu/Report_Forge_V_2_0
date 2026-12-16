@@ -1,5 +1,5 @@
-import type { CellAlign, TableBlock, TableCell } from '../types/document';
-import type { SpatialToken } from './spatialTableParser';
+import type { CellAlign, DocBlock, TableBlock, TableCell } from '../types/document';
+import { reconstructBlocksFromSpatialTokens, type SpatialToken } from './spatialTableParser';
 import { createCell, nextId } from './tableOps';
 
 export interface VisionGridGeometry {
@@ -64,7 +64,7 @@ export function analyzeAndPrepareVisionCanvas(
 ): VisionPreprocessResult {
   const srcW = source instanceof HTMLCanvasElement ? source.width : source.naturalWidth || source.width;
   const srcH = source instanceof HTMLCanvasElement ? source.height : source.naturalHeight || source.height;
-  const targetScale = srcW < 1500 ? Math.min(2.4, Math.max(1, 1650 / Math.max(1, srcW))) : 1;
+  const targetScale = srcW < 1750 ? Math.min(2.6, Math.max(1.2, 1800 / Math.max(1, srcW))) : 1;
 
   const w = Math.max(1, Math.round(srcW * targetScale));
   const h = Math.max(1, Math.round(srcH * targetScale));
@@ -121,20 +121,37 @@ export function analyzeAndPrepareVisionCanvas(
     }
   }
 
-  // Step 2: Detect border lines directly on edge contrast / non-background pixels
+  // Step 1b: Subtle 3x3 luminance sharpening kernel so small letters/digits never blur when upscaled
+  const sharpGray = new Uint8Array(gray);
+  for (let y = 1; y < h - 1; y++) {
+    const off = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = off + x;
+      const val =
+        5 * gray[idx] -
+        gray[idx - 1] -
+        gray[idx + 1] -
+        gray[idx - w] -
+        gray[idx + w];
+      sharpGray[idx] = Math.max(0, Math.min(255, val));
+    }
+  }
+  gray.set(sharpGray);
+
+  // Step 2: Detect border lines directly on edge contrast / non-background pixels (handles light-gray Office borders too)
   const isEdgeInk = new Uint8Array(w * h);
   for (let i = 0; i < w * h; i++) {
-    isEdgeInk[i] = gray[i] < 195 ? 1 : 0;
+    isEdgeInk[i] = gray[i] < 208 ? 1 : 0;
   }
 
   const hLineCandidates: number[] = [];
-  const minHRun = Math.max(40, Math.round(w * 0.34));
+  const minHRun = Math.max(38, Math.round(w * 0.30));
   for (let y = 1; y < h - 1; y++) {
     let run = 0;
     let maxRun = 0;
     const rowOff = y * w;
     for (let x = 0; x < w; x++) {
-      if (isEdgeInk[rowOff + x] || gray[rowOff + x] < 175) {
+      if (isEdgeInk[rowOff + x] || gray[rowOff + x] < 192) {
         run++;
         if (run > maxRun) maxRun = run;
       } else {
@@ -149,14 +166,14 @@ export function analyzeAndPrepareVisionCanvas(
   const yTop = hLines.length >= 2 ? Math.max(0, hLines[0] - 4) : 0;
   const yBot = hLines.length >= 2 ? Math.min(h - 1, hLines[hLines.length - 1] + 4) : h - 1;
   const spanH = Math.max(20, yBot - yTop);
-  const minVRun = Math.max(30, Math.round(spanH * 0.38));
+  const minVRun = Math.max(28, Math.round(spanH * 0.34));
 
   const vLineCandidates: number[] = [];
   for (let x = 1; x < w - 1; x++) {
     let run = 0;
     let maxRun = 0;
     for (let y = yTop; y <= yBot; y++) {
-      if (isEdgeInk[y * w + x] || gray[y * w + x] < 175) {
+      if (isEdgeInk[y * w + x] || gray[y * w + x] < 192) {
         run++;
         if (run > maxRun) maxRun = run;
       } else {
@@ -291,29 +308,84 @@ export function analyzeAndPrepareVisionCanvas(
 }
 
 /**
- * Maps spatially located OCR tokens directly onto Vision-detected table grid cells,
- * preserving exact columns, empty cells, multi-line cells, alignments, proportional widths,
- * and header styling.
+ * Renders a crisp padded white-bordered crop canvas for a single table cell inside a detected grid,
+ * scaling small cells upward so LSTM recognizes isolated digits, short words, and checkboxes cleanly.
  */
-export function buildTableFromVisionGrid(
-  tokens: SpatialToken[],
+export function renderVisionCellCropCanvas(
+  ocrCanvas: HTMLCanvasElement,
   grid: VisionGridGeometry,
-  caption = ''
-): TableBlock {
+  rowIdx: number,
+  colIdx: number
+): HTMLCanvasElement | null {
+  const [x0, x1] = grid.colBounds[colIdx];
+  const [y0, y1] = grid.rowBounds[rowIdx];
+  const padInset = 3;
+  const sx = Math.max(0, x0 + padInset);
+  const sy = Math.max(0, y0 + padInset);
+  const sw = Math.max(1, x1 - padInset - sx);
+  const sh = Math.max(1, y1 - padInset - sy);
+  if (sw < 6 || sh < 6) return null;
+
+  const scaleUp = sh < 44 ? 2.2 : sw < 90 ? 1.8 : 1.35;
+  const whiteMargin = 18;
+  const crop = document.createElement('canvas');
+  crop.width = Math.round(sw * scaleUp + whiteMargin * 2);
+  crop.height = Math.round(sh * scaleUp + whiteMargin * 2);
+  const ctx = crop.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, crop.width, crop.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(
+    ocrCanvas,
+    sx,
+    sy,
+    sw,
+    sh,
+    whiteMargin,
+    whiteMargin,
+    Math.round(sw * scaleUp),
+    Math.round(sh * scaleUp)
+  );
+  return crop;
+}
+
+export function mapTokensToVisionCells(
+  tokens: SpatialToken[],
+  grid: VisionGridGeometry
+): {
+  buckets: SpatialToken[][][];
+  outsideAbove: SpatialToken[];
+  outsideBelow: SpatialToken[];
+} {
   const rowCount = grid.rowBounds.length;
   const colCount = grid.colBounds.length;
+  const gridTop = grid.rowBounds[0]?.[0] ?? 0;
+  const gridBottom = grid.rowBounds[rowCount - 1]?.[1] ?? Infinity;
 
-  const cellTokenBuckets: SpatialToken[][][] = Array.from({ length: rowCount }, () =>
+  const buckets: SpatialToken[][][] = Array.from({ length: rowCount }, () =>
     Array.from({ length: colCount }, () => [])
   );
+  const outsideAbove: SpatialToken[] = [];
+  const outsideBelow: SpatialToken[] = [];
 
   for (const tok of tokens) {
     const cx = (tok.x0 + tok.x1) / 2;
     const cy = (tok.y0 + tok.y1) / 2;
 
+    if (cy < gridTop - 10) {
+      outsideAbove.push(tok);
+      continue;
+    }
+    if (cy > gridBottom + 10) {
+      outsideBelow.push(tok);
+      continue;
+    }
+
     let rIdx = grid.rowBounds.findIndex(([y0, y1]) => cy >= y0 - 4 && cy <= y1 + 4);
     if (rIdx < 0) {
-      // Closest row center if slightly outside top/bottom border
       let bestDist = Infinity;
       grid.rowBounds.forEach(([y0, y1], idx) => {
         const d = Math.abs(cy - (y0 + y1) / 2);
@@ -338,8 +410,25 @@ export function buildTableFromVisionGrid(
     }
     if (cIdx < 0) continue;
 
-    cellTokenBuckets[rIdx][cIdx].push(tok);
+    buckets[rIdx][cIdx].push(tok);
   }
+
+  return { buckets, outsideAbove, outsideBelow };
+}
+
+/**
+ * Maps spatially located OCR tokens (plus optional high-accuracy per-cell crop overrides)
+ * directly onto Vision-detected table grid cells, preserving exact columns, empty cells,
+ * multi-line cells, alignments, proportional widths, and header styling.
+ */
+export function buildTableFromVisionGrid(
+  tokens: SpatialToken[],
+  grid: VisionGridGeometry,
+  caption = '',
+  cellOverrides?: Record<string, string>
+): TableBlock {
+  const rowCount = grid.rowBounds.length;
+  const { buckets: cellTokenBuckets } = mapTokensToVisionCells(tokens, grid);
 
   const colPixelWidths = grid.colBounds.map(([x0, x1]) => Math.max(12, x1 - x0));
   const totalW = colPixelWidths.reduce((a, b) => a + b, 0) || 100;
@@ -356,7 +445,8 @@ export function buildTableFromVisionGrid(
       if (lum < 140) headerTextColor = '#ffffff';
     }
     return rowBuckets.map((bucket, cIdx) => {
-      if (bucket.length === 0) {
+      const overrideVal = cellOverrides?.[`${rIdx}:${cIdx}`];
+      if (bucket.length === 0 && !overrideVal) {
         return createCell({
           raw: '',
           bold: isHeader,
@@ -365,35 +455,40 @@ export function buildTableFromVisionGrid(
         });
       }
 
-      // Group bucket tokens by Y line inside the cell to preserve multi-line content
-      const sorted = [...bucket].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
-      const subLines: SpatialToken[][] = [];
-      for (const tok of sorted) {
-        const tMidY = (tok.y0 + tok.y1) / 2;
-        const lastLine = subLines[subLines.length - 1];
-        if (lastLine) {
-          const avgMidY =
-            lastLine.reduce((acc, s) => acc + (s.y0 + s.y1) / 2, 0) / lastLine.length;
-          const avgH = Math.max(8, lastLine[0].y1 - lastLine[0].y0);
-          if (Math.abs(tMidY - avgMidY) <= avgH * 0.6) {
-            lastLine.push(tok);
-            continue;
+      let raw = '';
+      if (overrideVal !== undefined && overrideVal.trim() !== '') {
+        raw = overrideVal.trim();
+      } else {
+        // Group bucket tokens by Y line inside the cell to preserve multi-line content
+        const sorted = [...bucket].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+        const subLines: SpatialToken[][] = [];
+        for (const tok of sorted) {
+          const tMidY = (tok.y0 + tok.y1) / 2;
+          const lastLine = subLines[subLines.length - 1];
+          if (lastLine) {
+            const avgMidY =
+              lastLine.reduce((acc, s) => acc + (s.y0 + s.y1) / 2, 0) / lastLine.length;
+            const avgH = Math.max(8, lastLine[0].y1 - lastLine[0].y0);
+            if (Math.abs(tMidY - avgMidY) <= avgH * 0.6) {
+              lastLine.push(tok);
+              continue;
+            }
           }
+          subLines.push([tok]);
         }
-        subLines.push([tok]);
-      }
 
-      const raw = subLines
-        .map((line) =>
-          line
-            .sort((a, b) => a.x0 - b.x0)
-            .map((t) => t.text)
-            .join(' ')
-            .trim()
-        )
-        .filter(Boolean)
-        .join('\n')
-        .trim();
+        raw = subLines
+          .map((line) =>
+            line
+              .sort((a, b) => a.x0 - b.x0)
+              .map((t) => t.text)
+              .join(' ')
+              .trim()
+          )
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+      }
 
       if (!isHeader && (raw === '✓' || raw === '✔' || raw === '☑' || raw === '[x]')) {
         return createCell({ kind: 'checkbox', checkState: 'checked', align: 'center' });
@@ -408,14 +503,16 @@ export function buildTableFromVisionGrid(
       // Infer cell horizontal alignment from position inside column boundary
       const [colX0, colX1] = grid.colBounds[cIdx];
       const cellSpan = Math.max(1, colX1 - colX0);
-      const contentMinX = Math.min(...bucket.map((b) => b.x0));
-      const contentMaxX = Math.max(...bucket.map((b) => b.x1));
-      const leftPad = Math.max(0, contentMinX - colX0);
-      const rightPad = Math.max(0, colX1 - contentMaxX);
       const isNum = /^[-+$₹€]?\s*[\d,]+(\.\d+)?%?$/.test(raw);
       let align: CellAlign = isNum ? 'right' : 'left';
-      if (!isNum && Math.abs(leftPad - rightPad) < cellSpan * 0.12 && leftPad > cellSpan * 0.16) {
-        align = 'center';
+      if (!isNum && bucket.length > 0) {
+        const contentMinX = Math.min(...bucket.map((b) => b.x0));
+        const contentMaxX = Math.max(...bucket.map((b) => b.x1));
+        const leftPad = Math.max(0, contentMinX - colX0);
+        const rightPad = Math.max(0, colX1 - contentMaxX);
+        if (Math.abs(leftPad - rightPad) < cellSpan * 0.12 && leftPad > cellSpan * 0.16) {
+          align = 'center';
+        }
       }
 
       return createCell({
@@ -438,7 +535,24 @@ export function buildTableFromVisionGrid(
     hasHeaderRow: trimmedRows.length > 1,
     striped: true,
     showGridLines: true,
+    keepOnSinglePage: true,
     colWidths,
     rows: trimmedRows.length > 0 ? trimmedRows : rows,
   };
+}
+
+/**
+ * Preserves surrounding headings/paragraphs above and below a Vision-detected bordered table.
+ */
+export function reconstructMixedLayoutWithVisionGrid(
+  tokens: SpatialToken[],
+  grid: VisionGridGeometry,
+  cellOverrides?: Record<string, string>,
+  caption = ''
+): DocBlock[] {
+  const { outsideAbove, outsideBelow } = mapTokensToVisionCells(tokens, grid);
+  const aboveBlocks = outsideAbove.length > 0 ? reconstructBlocksFromSpatialTokens(outsideAbove) : [];
+  const tableBlock = buildTableFromVisionGrid(tokens, grid, caption, cellOverrides);
+  const belowBlocks = outsideBelow.length > 0 ? reconstructBlocksFromSpatialTokens(outsideBelow) : [];
+  return [...aboveBlocks, tableBlock, ...belowBlocks];
 }

@@ -9,7 +9,9 @@ import type {
   PageOrientation,
   PageSetup,
   PageSizeKey,
+  ParagraphBlock,
   ReportDefaults,
+  TocBlock,
   TocEntry,
 } from '../types/document';
 
@@ -175,17 +177,42 @@ export function formatNumberValue(n: number, format: PageNumberFormat, totalInRa
 export function computePageNumberLabel(
   physicalPage: number,
   totalPages: number,
-  config: PageNumberConfig
+  config: PageNumberConfig,
+  tocPhysicalPages?: Set<number>
 ): string | null {
   if (!config.enabled) return null;
+  if (config.excludeIndexPages !== false && tocPhysicalPages?.has(physicalPage)) {
+    return null;
+  }
   const start = Math.max(1, config.startFromPage);
   const end = config.endAtPage !== null ? Math.min(totalPages, config.endAtPage) : totalPages;
   if (physicalPage < start || physicalPage > end) return null;
 
-  const displayedNum = config.startNumber + (physicalPage - start);
-  const totalInRange = Math.max(1, config.startNumber + (end - start));
-  const core = formatNumberValue(displayedNum, config.format, totalInRange);
+  let skippedBefore = 0;
+  let skippedInRange = 0;
+  if (config.excludeIndexPages !== false && tocPhysicalPages && tocPhysicalPages.size > 0) {
+    for (const tp of tocPhysicalPages) {
+      if (tp >= start && tp < physicalPage) skippedBefore++;
+      if (tp >= start && tp <= end) skippedInRange++;
+    }
+  }
+
+  const displayedNum = config.startNumber + (physicalPage - start - skippedBefore);
+  const totalInRange = Math.max(1, config.startNumber + (end - start - skippedInRange));
+  const core = formatNumberValue(Math.max(1, displayedNum), config.format, totalInRange);
   return `${config.prefix}${core}${config.suffix}`;
+}
+
+export function getTocPhysicalPages(pages: PaginatedPage[], blocks: DocBlock[]): Set<number> {
+  const tocIds = new Set(blocks.filter((b) => b.type === 'toc').map((b) => b.id));
+  const set = new Set<number>();
+  if (tocIds.size === 0) return set;
+  for (const p of pages) {
+    if (p.slices.some((s) => tocIds.has(s.blockId))) {
+      set.add(p.physicalPage);
+    }
+  }
+  return set;
 }
 
 export interface PageBlockSlice {
@@ -194,6 +221,10 @@ export interface PageBlockSlice {
   tableRowStart?: number;
   tableRowEnd?: number;
   repeatTableHeader?: boolean;
+  /** For multi-page Index (TOC) auto page break when filled */
+  tocEntryStart?: number;
+  tocEntryEnd?: number;
+  tocShowTitle?: boolean;
 }
 
 export interface PaginatedPage {
@@ -208,9 +239,15 @@ export interface TableMeasurement {
   rowHeights: number[];
 }
 
+export interface TocMeasurement {
+  titleHeight: number;
+  rowHeights: number[];
+}
+
 export interface BlockMeasurements {
   heights: Record<string, number>;
   tables: Record<string, TableMeasurement>;
+  tocs?: Record<string, TocMeasurement>;
 }
 
 const BLOCK_GAP_PX = 10;
@@ -275,8 +312,9 @@ export function paginateBlocks(
     if (block.type === 'table') {
       const tm = measurements.tables[block.id];
       const totalMeasured = measurements.heights[block.id] ?? getFallbackHeight(block);
+      const keepSingle = block.keepOnSinglePage !== false;
 
-      if (!tm || totalMeasured <= contentHeightPx - currentUsed) {
+      if (!tm || totalMeasured <= contentHeightPx - currentUsed || (keepSingle && totalMeasured <= contentHeightPx)) {
         if (currentPage().slices.length > 0 && currentUsed + totalMeasured > contentHeightPx) {
           startNewPage();
         }
@@ -341,6 +379,58 @@ export function paginateBlocks(
         isFirstSlice = false;
 
         if (r < block.rows.length) {
+          startNewPage();
+        }
+      }
+      continue;
+    }
+
+    if (block.type === 'toc') {
+      const tocM = measurements.tocs?.[block.id];
+      const totalMeasured = measurements.heights[block.id] ?? getFallbackHeight(block);
+
+      if (!tocM || tocM.rowHeights.length === 0 || totalMeasured <= contentHeightPx - currentUsed) {
+        if (currentPage().slices.length > 0 && currentUsed + totalMeasured > contentHeightPx) {
+          startNewPage();
+        }
+        currentPage().slices.push({ blockId: block.id });
+        currentUsed += totalMeasured + BLOCK_GAP_PX;
+        continue;
+      }
+
+      const firstRowH = tocM.rowHeights[0] ?? 24;
+      if (currentPage().slices.length > 0 && currentUsed + tocM.titleHeight + firstRowH > contentHeightPx) {
+        startNewPage();
+      }
+
+      let eIdx = 0;
+      let isFirstSlice = true;
+      while (eIdx < tocM.rowHeights.length) {
+        const overhead = (isFirstSlice ? tocM.titleHeight + 8 : 8);
+        let usedInSlice = overhead;
+        const sliceStart = eIdx;
+
+        while (eIdx < tocM.rowHeights.length) {
+          const rh = tocM.rowHeights[eIdx] ?? 24;
+          if (eIdx > sliceStart && currentUsed + usedInSlice + rh > contentHeightPx) {
+            break;
+          }
+          usedInSlice += rh;
+          eIdx++;
+          if (currentUsed + usedInSlice > contentHeightPx) {
+            break;
+          }
+        }
+
+        currentPage().slices.push({
+          blockId: block.id,
+          tocEntryStart: sliceStart,
+          tocEntryEnd: eIdx,
+          tocShowTitle: isFirstSlice,
+        });
+        currentUsed += usedInSlice + BLOCK_GAP_PX;
+        isFirstSlice = false;
+        if (eIdx < tocM.rowHeights.length) {
           startNewPage();
         }
       }
@@ -437,7 +527,8 @@ export function computeTocEntries(
   pages: PaginatedPage[],
   defaults: ReportDefaults,
   pageNumberConfig: PageNumberConfig,
-  maxLevel: 1 | 2 | 3 = 3
+  maxLevel: 1 | 2 | 3 = 3,
+  tocPhysicalPages?: Set<number>
 ): TocEntry[] {
   const blockPageMap = new Map<string, number>();
   for (const page of pages) {
@@ -459,15 +550,20 @@ export function computeTocEntries(
     const physicalPage = blockPageMap.get(hb.id) ?? 1;
 
     // Compute clean page number for the TOC entry
-    const formatted = computePageNumberLabel(physicalPage, totalPages, {
-      ...pageNumberConfig,
-      format:
-        pageNumberConfig.format === 'page-of' || pageNumberConfig.format === 'page-x'
-          ? 'numeric'
-          : pageNumberConfig.format,
-      prefix: '',
-      suffix: '',
-    });
+    const formatted = computePageNumberLabel(
+      physicalPage,
+      totalPages,
+      {
+        ...pageNumberConfig,
+        format:
+          pageNumberConfig.format === 'page-of' || pageNumberConfig.format === 'page-x'
+            ? 'numeric'
+            : pageNumberConfig.format,
+        prefix: '',
+        suffix: '',
+      },
+      tocPhysicalPages
+    );
 
     entries.push({
       blockId: hb.id,
@@ -480,6 +576,89 @@ export function computeTocEntries(
   }
 
   return entries;
+}
+
+export function getTocEntriesForBlock(
+  tocBlock: TocBlock,
+  blocks: DocBlock[],
+  pages: PaginatedPage[],
+  defaults: ReportDefaults,
+  pageNumberConfig: PageNumberConfig,
+  tocPhysicalPages?: Set<number>
+): TocEntry[] {
+  if (tocBlock.locked && tocBlock.frozenEntries) {
+    return tocBlock.frozenEntries;
+  }
+
+  const blockPageMap = new Map<string, number>();
+  for (const page of pages) {
+    for (const slice of page.slices) {
+      if (!blockPageMap.has(slice.blockId)) {
+        blockPageMap.set(slice.blockId, page.physicalPage);
+      }
+    }
+  }
+  const headingNums = computeHeadingNumbers(blocks, defaults.autoNumberHeadings);
+  const totalPages = pages.length;
+
+  const formatEntryPage = (physicalPage: number): string => {
+    const formatted = computePageNumberLabel(
+      physicalPage,
+      totalPages,
+      {
+        ...pageNumberConfig,
+        format:
+          pageNumberConfig.format === 'page-of' || pageNumberConfig.format === 'page-x'
+            ? 'numeric'
+            : pageNumberConfig.format,
+        prefix: '',
+        suffix: '',
+      },
+      tocPhysicalPages
+    );
+    return formatted ?? String(physicalPage);
+  };
+
+  if (tocBlock.autoUpdate === false) {
+    const allowedIds = new Set(tocBlock.manualBlockIds ?? []);
+    const entries: TocEntry[] = [];
+    for (const b of blocks) {
+      if (!allowedIds.has(b.id)) continue;
+      const physicalPage = blockPageMap.get(b.id) ?? 1;
+      if (b.type === 'heading') {
+        entries.push({
+          blockId: b.id,
+          level: b.level,
+          numberLabel: headingNums[b.id] ?? '',
+          text: stripHtmlToText(b.html) || 'Untitled Heading',
+          physicalPage,
+          displayPage: formatEntryPage(physicalPage),
+        });
+      } else if (b.type === 'paragraph') {
+        const pb = b as ParagraphBlock;
+        entries.push({
+          blockId: b.id,
+          level: 2,
+          numberLabel: '',
+          text: stripHtmlToText(pb.html).slice(0, 72) || 'Section Entry',
+          physicalPage,
+          displayPage: formatEntryPage(physicalPage),
+        });
+      } else if (b.type === 'table') {
+        entries.push({
+          blockId: b.id,
+          level: 2,
+          numberLabel: '',
+          text: b.caption || 'Table Entry',
+          physicalPage,
+          displayPage: formatEntryPage(physicalPage),
+        });
+      }
+    }
+    return entries;
+  }
+
+  return computeTocEntries(blocks, pages, defaults, pageNumberConfig, tocBlock.maxLevel, tocPhysicalPages);
 }
 
 export function detectFreeMoveCollisions(

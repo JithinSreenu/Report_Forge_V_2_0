@@ -7,9 +7,12 @@ import {
   detectFreeMoveCollisions,
   getPageDimensionsMm,
   getPageGeometryPx,
+  getTocEntriesForBlock,
+  getTocPhysicalPages,
+  paginateBlocks,
   shouldRenderHeaderFooterBand,
 } from '../paginationEngine';
-import { buildTableFromVisionGrid, cluster1DLines } from '../visionTableOcr';
+import { buildTableFromVisionGrid, cluster1DLines, reconstructMixedLayoutWithVisionGrid } from '../visionTableOcr';
 import { instantiateBatchDocument } from '../batchGenerator';
 import {
   parseClipboardTableData,
@@ -556,5 +559,96 @@ describe('Vision Table Grid Reconstruction & Free-Move Collision Detection', () 
       getPageGeometryPx(doc.pageSetup)
     );
     expect(warnings.some((w) => w.includes('Free-moved table offset'))).toBe(true);
+  });
+
+  it('keeps complete tables on a single page, breaks long TOC across pages, hides page numbers on Index page, and supports manual/locked Index', () => {
+    const doc = createStandardReportDocument();
+    const toc = doc.blocks.find((b) => b.type === 'toc');
+    expect(toc).toBeDefined();
+
+    // 1. Single-page table keep test: paragraph (500px) + table (300px, fits in 700px full page) -> table moves intact to page 2 without splitting
+    const pBig = {
+      id: 'p_tall',
+      type: 'paragraph' as const,
+      html: 'Tall section',
+      align: 'left' as const,
+      listType: 'none' as const,
+      indent: 0,
+    };
+    const tbl = createTableBlock(5, 3);
+    tbl.keepOnSinglePage = true;
+    const pagesSingle = paginateBlocks(
+      [pBig, tbl],
+      {
+        heights: { p_tall: 500, [tbl.id]: 300 },
+        tables: { [tbl.id]: { captionHeight: 24, headerHeight: 36, rowHeights: [36, 52, 52, 52, 52] } },
+      },
+      700
+    );
+    expect(pagesSingle.length).toBe(2);
+    expect(pagesSingle[1].slices[0].blockId).toBe(tbl.id);
+    expect(pagesSingle[1].slices[0].tableRowStart).toBeUndefined();
+
+    // 2. Multi-page TOC auto-break + Index page number suppression
+    const tocId = 'toc_long';
+    const tocBlk = {
+      id: tocId,
+      type: 'toc' as const,
+      title: 'Index',
+      maxLevel: 3 as const,
+      showPageNumbers: true,
+      dotLeader: true,
+      autoUpdate: false,
+      locked: false,
+      manualBlockIds: ['h1_target'],
+    };
+    const h1 = { id: 'h1_target', type: 'heading' as const, level: 1 as const, html: 'Selected Manual Heading', align: 'left' as const };
+    const h2 = { id: 'h2_excluded', type: 'heading' as const, level: 2 as const, html: 'Excluded Heading', align: 'left' as const };
+    const pagesToc = paginateBlocks(
+      [tocBlk, h1, h2],
+      {
+        heights: { [tocId]: 450, h1_target: 40, h2_excluded: 36 },
+        tables: {},
+        tocs: { [tocId]: { titleHeight: 40, rowHeights: Array.from({ length: 12 }, () => 34) } },
+      },
+      260
+    );
+    expect(pagesToc.filter((p) => p.slices.some((s) => s.blockId === tocId)).length).toBeGreaterThan(1);
+
+    const tocPgSet = getTocPhysicalPages(pagesToc, [tocBlk, h1, h2]);
+    const pgConfig = { ...doc.pageSetup.pageNumbers, enabled: true, startFromPage: 1, excludeIndexPages: true };
+    expect(computePageNumberLabel(1, pagesToc.length, pgConfig, tocPgSet)).toBeNull();
+
+    const manualEntries = getTocEntriesForBlock(tocBlk, [tocBlk, h1, h2], pagesToc, doc.defaults, pgConfig, tocPgSet);
+    expect(manualEntries.map((e) => e.blockId)).toEqual(['h1_target']);
+
+    // 3. Mixed layout Vision reconstruction (heading above + bordered grid table with cellOverride + paragraph below)
+    const grid = {
+      colBounds: [
+        [20, 140],
+        [140, 260],
+      ] as [number, number][],
+      rowBounds: [
+        [100, 140],
+        [140, 180],
+      ] as [number, number][],
+      headerBgHex: '#1e3a5f',
+    };
+    const mixed = reconstructMixedLayoutWithVisionGrid(
+      [
+        { text: '1. Summary Results', x0: 20, y0: 20, x1: 200, y1: 42 },
+        { text: 'Metric', x0: 30, y0: 112, x1: 80, y1: 126 },
+        { text: 'Score', x0: 160, y0: 112, x1: 200, y1: 126 },
+        { text: 'Torque', x0: 30, y0: 152, x1: 80, y1: 166 },
+        // intentionally omit col 1 so cellOverride supplies it!
+        { text: 'Verified by lab inspector.', x0: 20, y0: 210, x1: 220, y1: 224 },
+      ],
+      grid,
+      { '1:1': '98.5' }
+    );
+    expect(mixed.map((b) => b.type)).toEqual(['heading', 'table', 'paragraph']);
+    if (mixed[1].type === 'table') {
+      expect(mixed[1].rows[1][1].raw).toBe('98.5');
+    }
   });
 });

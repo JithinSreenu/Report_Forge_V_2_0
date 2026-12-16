@@ -579,6 +579,18 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                     />
                     Auto-Resize Text
                   </label>
+                  <label
+                    className="no-print"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, cursor: 'pointer', color: '#334155' }}
+                    title="Keep complete table on a single page (avoids splitting across page break unless taller than a whole page)"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={block.keepOnSinglePage !== false}
+                      onChange={(e) => onUpdateBlock({ ...block, keepOnSinglePage: e.target.checked })}
+                    />
+                    Keep 1 Page
+                  </label>
                   {(block.widthPx || block.heightPx || block.offsetX || block.offsetY) ? (
                     <button
                       type="button"
@@ -1593,6 +1605,46 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
             }}
           >
             Delete Column
+          </button>
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+          <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', padding: '2px 4px' }}>
+            Table Heading &amp; Pagination
+          </div>
+          <div style={{ display: 'flex', gap: 3, alignItems: 'center', padding: '2px 4px' }}>
+            <span style={{ fontSize: 11, color: '#334155' }}>Hdr Fill:</span>
+            {['#1e3a5f', '#1e40af', '#0f766e', '#334155', '#7c2d12', '#e2e8f0'].map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                title={`Set Table Header Row Fill (${hex})`}
+                style={{
+                  width: 16,
+                  height: 16,
+                  borderRadius: 3,
+                  border: '1px solid #94a3b8',
+                  background: hex,
+                  cursor: 'pointer',
+                }}
+                onClick={() => {
+                  const textCol = hex === '#e2e8f0' ? '#0f172a' : '#ffffff';
+                  const nextRows = block.rows.map((r, ri) =>
+                    ri === 0 ? r.map((c) => ({ ...c, bgColor: hex, color: textCol, bold: true })) : r
+                  );
+                  onUpdateBlock({ ...block, hasHeaderRow: true, rows: nextRows });
+                  setContextMenu(null);
+                }}
+              />
+            ))}
+          </div>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock({ ...block, keepOnSinglePage: block.keepOnSinglePage === false });
+              setContextMenu(null);
+            }}
+          >
+            {block.keepOnSinglePage !== false ? '✓ Keep Complete Table on 1 Page' : '○ Allow Table Page Split'}
           </button>
         </div>
       )}

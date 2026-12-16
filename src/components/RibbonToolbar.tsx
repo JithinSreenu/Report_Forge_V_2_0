@@ -27,6 +27,7 @@ import {
   Merge,
   Minus,
   Outdent,
+  Paintbrush,
   PenTool,
   Plus,
   RotateCcw,
@@ -116,6 +117,8 @@ interface RibbonToolbarProps {
   onSelectCell?: (sel: ActiveCellSelection) => void;
   swapPendingCell?: ActiveCellSelection | null;
   onSetSwapPendingCell?: (sel: ActiveCellSelection | null) => void;
+  formatPainterActive?: boolean;
+  onToggleFormatPainter?: () => void;
 }
 
 export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
@@ -143,7 +146,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onSelectCell,
   swapPendingCell,
   onSetSwapPendingCell,
+  formatPainterActive = false,
+  onToggleFormatPainter,
 }) => {
+  const [selectionFontPt, setSelectionFontPt] = useState<number | null>(null);
   const [showTextColors, setShowTextColors] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
   const [showTablePicker, setShowTablePicker] = useState(false);
@@ -184,6 +190,34 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       window.removeEventListener('keydown', onEsc, true);
     };
   }, [showDropdownPop, showHighlights, showTablePicker, showTextColors, showTolerancePop]);
+
+  useEffect(() => {
+    const syncSelectionFont = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) {
+        setSelectionFontPt(null);
+        return;
+      }
+      const node = sel.anchorNode;
+      const el = node?.nodeType === Node.TEXT_NODE ? node.parentElement : (node as HTMLElement | null);
+      const editable = el?.closest?.('[contenteditable="true"]') as HTMLElement | null;
+      if (!editable || !el) {
+        setSelectionFontPt(null);
+        return;
+      }
+      const inlineEl = el.closest?.('span[style*="font-size"], font[size]') as HTMLElement | null;
+      const targetEl = inlineEl || el;
+      const px = parseFloat(window.getComputedStyle(targetEl).fontSize);
+      if (Number.isFinite(px) && px > 0) {
+        const pt = Math.round(((px * 72) / 96) * 2) / 2;
+        setSelectionFontPt(pt);
+      } else {
+        setSelectionFontPt(null);
+      }
+    };
+    document.addEventListener('selectionchange', syncSelectionFont);
+    return () => document.removeEventListener('selectionchange', syncSelectionFont);
+  }, []);
 
   const activeTable =
     activeBlock?.type === 'table'
@@ -230,6 +264,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   };
 
   const applyFontSize = (pt: number) => {
+    setSelectionFontPt(pt);
     if (hasNonCollapsedSelectionInEditable()) {
       applyInlineSpanStyle('fontSize', `${pt}pt`);
       return;
@@ -332,12 +367,38 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     }
   };
 
-  const currentFontSize =
-    selectedCell?.fontSize ??
-    (activeBlock && (activeBlock.type === 'paragraph' || activeBlock.type === 'heading')
+  const activeHeadingDefaultSize =
+    activeBlock?.type === 'heading'
+      ? activeBlock.level === 1
+        ? doc.defaults.h1FontSize
+        : activeBlock.level === 2
+        ? doc.defaults.h2FontSize
+        : doc.defaults.h3FontSize
+      : undefined;
+
+  const activeTableCellSize =
+    selectedCell && activeTable && activeCell
+      ? selectedCell.fontSize ??
+        (activeTable.hasHeaderRow && activeCell.row === 0
+          ? doc.defaults.tableHeaderFontSize
+          : doc.defaults.tableBodyFontSize)
+      : undefined;
+
+  const activeTextBlockSize =
+    activeBlock && (activeBlock.type === 'paragraph' || activeBlock.type === 'heading' || activeBlock.type === 'textbox')
       ? activeBlock.fontSize
-      : undefined) ??
+      : undefined;
+
+  const currentFontSize =
+    selectionFontPt ??
+    activeTableCellSize ??
+    activeTextBlockSize ??
+    activeHeadingDefaultSize ??
     doc.defaults.baseFontSize;
+
+  const fontSizeOptions = FONT_SIZES_PT.includes(currentFontSize)
+    ? FONT_SIZES_PT
+    : [...FONT_SIZES_PT, currentFontSize].sort((a, b) => a - b);
 
   return (
     <div ref={ribbonRef} className="ribbon-wrapper no-print">
@@ -406,9 +467,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               title="Font Size (pt)"
               value={currentFontSize}
               onChange={(e) => applyFontSize(Number(e.target.value))}
-              style={{ width: 62 }}
+              style={{ width: 66 }}
             >
-              {FONT_SIZES_PT.map((sz) => (
+              {fontSizeOptions.map((sz) => (
                 <option key={sz} value={sz}>
                   {sz} pt
                 </option>
@@ -553,9 +614,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       {c === 'transparent' ? '∅' : ''}
                     </button>
                   ))}
+                  <input
+                    type="color"
+                    title="Custom Cell / Text Fill Color"
+                    onChange={(e) => applyHighlightColor(e.target.value)}
+                    style={{ width: 24, height: 24, padding: 0, border: 'none', cursor: 'pointer' }}
+                  />
                 </div>
               )}
             </div>
+            {onToggleFormatPainter && (
+              <button
+                type="button"
+                className={`tool-btn ${formatPainterActive ? 'active' : ''}`}
+                title="Format Painter: Click to copy active formatting, then click target block/cell"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onToggleFormatPainter}
+              >
+                <Paintbrush size={13} /> Painter
+              </button>
+            )}
           </div>
 
           <div className="ribbon-group">
@@ -1664,24 +1742,108 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   />
                   Striped
                 </label>
-                <span className="ribbon-label" style={{ marginLeft: 4 }}>Hdr Size:</span>
-                <select
-                  className="tool-select"
-                  title="Standard Table Heading Font Size (applies uniformly to all table headers)"
-                  value={doc.defaults.tableHeaderFontSize}
-                  onChange={(e) =>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={activeTable.keepOnSinglePage !== false}
+                    onChange={(e) => onUpdateActiveBlock({ ...activeTable, keepOnSinglePage: e.target.checked })}
+                  />
+                  Keep 1 Page
+                </label>
+                <span className="ribbon-label" style={{ marginLeft: 4 }}>Hdr Fill:</span>
+                <input
+                  type="color"
+                  title="Table Column Heading Background Fill Color"
+                  value={activeTable.rows[0]?.[0]?.bgColor ?? doc.defaults.tableHeaderBg}
+                  onChange={(e) => {
+                    const bg = e.target.value;
+                    const nextRows = activeTable.rows.map((r, ri) =>
+                      ri === 0 ? r.map((c) => ({ ...c, bgColor: bg, bold: true })) : r
+                    );
+                    onUpdateActiveBlock({ ...activeTable, hasHeaderRow: true, rows: nextRows });
                     onChangeDoc((prev) => ({
                       ...prev,
-                      defaults: { ...prev.defaults, tableHeaderFontSize: Number(e.target.value) },
-                    }))
-                  }
+                      defaults: { ...prev.defaults, tableHeaderBg: bg },
+                    }));
+                  }}
+                  style={{ width: 24, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 4, cursor: 'pointer' }}
+                />
+                <span className="ribbon-label">Hdr Text:</span>
+                <input
+                  type="color"
+                  title="Table Column Heading Text Color"
+                  value={activeTable.rows[0]?.[0]?.color ?? doc.defaults.tableHeaderColor}
+                  onChange={(e) => {
+                    const col = e.target.value;
+                    const nextRows = activeTable.rows.map((r, ri) =>
+                      ri === 0 ? r.map((c) => ({ ...c, color: col })) : r
+                    );
+                    onUpdateActiveBlock({ ...activeTable, rows: nextRows });
+                    onChangeDoc((prev) => ({
+                      ...prev,
+                      defaults: { ...prev.defaults, tableHeaderColor: col },
+                    }));
+                  }}
+                  style={{ width: 24, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 4, cursor: 'pointer' }}
+                />
+                <span className="ribbon-label">Hdr Size:</span>
+                <select
+                  className="tool-select"
+                  title="Table Heading Font Size (updates header row & standard size)"
+                  value={activeTable.rows[0]?.[0]?.fontSize ?? doc.defaults.tableHeaderFontSize}
+                  onChange={(e) => {
+                    const sz = Number(e.target.value);
+                    const nextRows = activeTable.rows.map((r, ri) =>
+                      ri === 0 ? r.map((c) => ({ ...c, fontSize: sz })) : r
+                    );
+                    onUpdateActiveBlock({ ...activeTable, rows: nextRows });
+                    onChangeDoc((prev) => ({
+                      ...prev,
+                      defaults: { ...prev.defaults, tableHeaderFontSize: sz },
+                    }));
+                  }}
                   style={{ width: 62 }}
                 >
-                  {[9, 9.5, 10, 10.5, 11, 12, 13].map((sz) => (
+                  {[8, 9, 9.5, 10, 10.5, 11, 12, 13, 14, 16, 18].map((sz) => (
                     <option key={sz} value={sz}>
                       {sz}pt
                     </option>
                   ))}
+                </select>
+                <select
+                  className="tool-select"
+                  title="Quick Office Table Theme Preset"
+                  defaultValue=""
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) return;
+                    const themes: Record<string, { bg: string; fg: string; striped: boolean }> = {
+                      navy: { bg: '#1e3a5f', fg: '#ffffff', striped: true },
+                      royal: { bg: '#1e40af', fg: '#ffffff', striped: true },
+                      slate: { bg: '#334155', fg: '#ffffff', striped: true },
+                      teal: { bg: '#0f766e', fg: '#ffffff', striped: true },
+                      light: { bg: '#e2e8f0', fg: '#0f172a', striped: false },
+                    };
+                    const t = themes[val];
+                    if (!t) return;
+                    const nextRows = activeTable.rows.map((r, ri) =>
+                      ri === 0 ? r.map((c) => ({ ...c, bgColor: t.bg, color: t.fg, bold: true })) : r
+                    );
+                    onUpdateActiveBlock({ ...activeTable, hasHeaderRow: true, striped: t.striped, rows: nextRows });
+                    onChangeDoc((prev) => ({
+                      ...prev,
+                      defaults: { ...prev.defaults, tableHeaderBg: t.bg, tableHeaderColor: t.fg },
+                    }));
+                    e.target.value = '';
+                  }}
+                  style={{ width: 96 }}
+                >
+                  <option value="">Table Theme...</option>
+                  <option value="navy">Classic Navy</option>
+                  <option value="royal">Office Blue</option>
+                  <option value="slate">Executive Slate</option>
+                  <option value="teal">Emerald QA</option>
+                  <option value="light">Minimal Light</option>
                 </select>
                 {selectedCell && (
                   <select
@@ -1936,6 +2098,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 }
               />
               Page Numbers
+            </label>
+            <label
+              className="hf-check-label"
+              title="Automatically hide page numbers on Index (Table of Contents) pages"
+            >
+              <input
+                type="checkbox"
+                checked={doc.pageSetup.pageNumbers.excludeIndexPages !== false}
+                onChange={(e) =>
+                  onChangeDoc((prev) => ({
+                    ...prev,
+                    pageSetup: {
+                      ...prev.pageSetup,
+                      pageNumbers: { ...prev.pageSetup.pageNumbers, excludeIndexPages: e.target.checked },
+                    },
+                  }))
+                }
+              />
+              Hide Pg # on Index
             </label>
 
             <span className="ribbon-label">From Pg:</span>

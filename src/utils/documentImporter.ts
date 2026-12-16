@@ -13,6 +13,7 @@ import type {
 import { runOfflineOcrDetailed } from './offlineOcr';
 import { reconstructBlocksFromSpatialTokens, type SpatialToken } from './spatialTableParser';
 import { createCell, nextId } from './tableOps';
+import { analyzeAndPrepareVisionCanvas, reconstructMixedLayoutWithVisionGrid } from './visionTableOcr';
 
 let cachedPdfWorkerUrl: string | null = null;
 function ensurePdfWorkerConfigured() {
@@ -592,6 +593,7 @@ interface PdfTextLineItem {
   y: number;
   w: number;
   h: number;
+  isBold?: boolean;
 }
 
 function reconstructPdfPageLines(items: PdfTextLineItem[]): string {
@@ -666,19 +668,23 @@ export async function importPdfFile(
   for (let p = 1; p <= pdf.numPages; p++) {
     onProgress?.(`Extracting PDF page ${p} of ${pdf.numPages}...`, Math.round((p / pdf.numPages) * 45));
     const page = await pdf.getPage(p);
-    const viewport = page.getViewport({ scale: 1.0 });
     const content = await page.getTextContent();
+    const stylesMap = (content.styles ?? {}) as Record<string, { fontFamily?: string }>;
     const lineItems: PdfTextLineItem[] = [];
     for (const item of content.items) {
       if ('str' in item && 'transform' in item) {
         const w = 'width' in item && typeof item.width === 'number' ? item.width : item.str.length * 4.5;
         const h = 'height' in item && typeof item.height === 'number' && item.height > 0 ? item.height : 12;
+        const fName = 'fontName' in item && typeof item.fontName === 'string' ? item.fontName : '';
+        const fam = stylesMap[fName]?.fontFamily ?? '';
+        const isBold = /bold|black|heavy|demi|semibold/i.test(`${fName} ${fam}`);
         lineItems.push({
           str: item.str,
           x: item.transform[4],
           y: item.transform[5],
           w,
           h,
+          isBold,
         });
       }
     }
@@ -689,33 +695,64 @@ export async function importPdfFile(
       if (options.mode === 'paragraphs-only') {
         allBlocks.push(...convertRawTextToBlocks(text, options));
       } else {
-        // Convert PDF coordinates (bottom-left origin) -> top-down spatial tokens for exact table grid matching
+        const pdfScale = 2.0;
+        const hiViewport = page.getViewport({ scale: pdfScale });
         const spatialTokens: SpatialToken[] = lineItems
           .filter((it) => it.str.trim())
           .map((it) => {
-            const topY = viewport.height - it.y - it.h;
+            const pt = hiViewport.convertToViewportPoint(it.x, it.y);
+            const scaledH = it.h * pdfScale;
+            const scaledW = Math.max(4, it.w) * pdfScale;
+            const bottomY = pt[1];
+            const topY = bottomY - scaledH;
             return {
               text: it.str.trim(),
-              x0: it.x,
-              x1: it.x + Math.max(4, it.w),
+              x0: pt[0],
+              x1: pt[0] + scaledW,
               y0: topY,
-              y1: topY + it.h,
+              y1: bottomY,
+              fontSize: scaledH,
+              isBold: it.isBold,
             };
           });
-        const spatialBlocks = reconstructBlocksFromSpatialTokens(spatialTokens, {
-          forceTable: options.mode === 'table-preferred',
-        });
-        if (spatialBlocks.length > 0 && spatialBlocks.some((b) => b.type === 'table')) {
-          allBlocks.push(...spatialBlocks);
+
+        // Render vector PDF page at 2x to detect exact bordered tables & header fill colors visually
+        let pageVisionGrid: ReturnType<typeof analyzeAndPrepareVisionCanvas>['grid'] = null;
+        if (typeof document !== 'undefined') {
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.ceil(hiViewport.width);
+            canvas.height = Math.ceil(hiViewport.height);
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              await page.render({ canvasContext: ctx, viewport: hiViewport, canvas }).promise;
+              const vis = analyzeAndPrepareVisionCanvas(canvas, false);
+              pageVisionGrid = vis.grid;
+            }
+          } catch {
+            pageVisionGrid = null;
+          }
+        }
+
+        if (pageVisionGrid && spatialTokens.length > 0) {
+          const mixed = reconstructMixedLayoutWithVisionGrid(spatialTokens, pageVisionGrid);
+          allBlocks.push(...mixed);
         } else {
-          allBlocks.push(...convertRawTextToBlocks(text, options));
+          const spatialBlocks = reconstructBlocksFromSpatialTokens(spatialTokens, {
+            forceTable: options.mode === 'table-preferred',
+          });
+          if (spatialBlocks.length > 0) {
+            allBlocks.push(...spatialBlocks);
+          } else {
+            allBlocks.push(...convertRawTextToBlocks(text, options));
+          }
         }
       }
     } else {
-      // Scanned PDF page -> render to canvas & run offline OCR
+      // Scanned PDF page -> render at 2.4x DPI to canvas & run hybrid Vision offline OCR
       usedOcr = true;
-      onProgress?.(`Scanned PDF page ${p} detected — running offline OCR...`, 50);
-      const hiViewport = page.getViewport({ scale: 2.0 });
+      onProgress?.(`Scanned PDF page ${p} detected — running Vision OCR...`, 50);
+      const hiViewport = page.getViewport({ scale: 2.4 });
       const canvas = document.createElement('canvas');
       canvas.width = Math.ceil(hiViewport.width);
       canvas.height = Math.ceil(hiViewport.height);

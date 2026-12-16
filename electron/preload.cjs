@@ -6,4 +6,7 @@ contextBridge.exposeInMainWorld('rfgDesktop', {
   syncLibraryFolder: (folderPath, localPayload) =>
     ipcRenderer.invoke('rfg:sync-folder', { folderPath, localPayload }),
   onOpenedFile: (cb) => ipcRenderer.on('rfg:opened-file', (_event, payload) => cb(payload)),
+  onOpenedExternalFile: (cb) => ipcRenderer.on('rfg:opened-external-file', (_event, payload) => cb(payload)),
+  openExternalFileDialog: () => ipcRenderer.invoke('rfg:open-external-dialog'),
+  openPathWithSystemApp: (filePath) => ipcRenderer.invoke('rfg:open-path-external', filePath),
 });

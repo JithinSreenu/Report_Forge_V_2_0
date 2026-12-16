@@ -1,8 +1,40 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 
 let mainWindow = null;
+
+function dispatchOpenedFile(targetWin, filePath) {
+  if (!targetWin || !filePath || !fs.existsSync(filePath)) return;
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile()) return;
+  const lower = filePath.toLowerCase();
+  try {
+    if (lower.endsWith('.rfg') || lower.endsWith('.rgen.json')) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      targetWin.webContents.send('rfg:opened-file', { filePath, content });
+    } else {
+      const buf = fs.readFileSync(filePath);
+      targetWin.webContents.send('rfg:opened-external-file', {
+        filePath,
+        fileName: path.basename(filePath),
+        base64: buf.toString('base64'),
+      });
+    }
+  } catch {
+    // ignore read error
+  }
+}
+
+function extractCliFilePath(argv) {
+  return argv.find(
+    (arg) =>
+      arg &&
+      !arg.startsWith('-') &&
+      /\.(rfg|rgen\.json|pdf|docx|xlsx|xls|csv|tsv|png|jpe?g|webp|bmp|gif|txt|md|html?)$/i.test(arg) &&
+      fs.existsSync(arg)
+  );
+}
 
 function createWindow(fileToOpen) {
   const iconPath = path.join(__dirname, '..', 'build', 'icon.png');
@@ -27,19 +59,23 @@ function createWindow(fileToOpen) {
 
   if (fileToOpen && fs.existsSync(fileToOpen)) {
     mainWindow.webContents.once('did-finish-load', () => {
-      try {
-        const content = fs.readFileSync(fileToOpen, 'utf8');
-        mainWindow.webContents.send('rfg:opened-file', { filePath: fileToOpen, content });
-      } catch {
-        // ignore read error
-      }
+      dispatchOpenedFile(mainWindow, fileToOpen);
     });
   }
 }
 
 app.whenReady().then(() => {
-  const cliFile = process.argv.find((arg) => arg.endsWith('.rfg') || arg.endsWith('.rgen.json'));
+  const cliFile = extractCliFilePath(process.argv.slice(1));
   createWindow(cliFile);
+
+  app.on('open-file', (ev, filePath) => {
+    ev.preventDefault();
+    if (mainWindow) {
+      dispatchOpenedFile(mainWindow, filePath);
+    } else {
+      createWindow(filePath);
+    }
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -70,4 +106,31 @@ ipcMain.handle('rfg:sync-folder', async (_event, { folderPath, localPayload }) =
     fs.writeFileSync(targetFile, localPayload, 'utf8');
   }
   return { targetFile, remoteContent };
+});
+
+ipcMain.handle('rfg:open-external-dialog', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Open External File with ReportForge Studio',
+    properties: ['openFile'],
+    filters: [
+      {
+        name: 'All Supported Documents & Reports',
+        extensions: ['rfg', 'json', 'pdf', 'docx', 'xlsx', 'xls', 'csv', 'tsv', 'png', 'jpg', 'jpeg', 'webp', 'txt', 'md', 'html'],
+      },
+    ],
+  });
+  if (res.canceled || res.filePaths.length === 0) return null;
+  const filePath = res.filePaths[0];
+  const buf = fs.readFileSync(filePath);
+  return {
+    filePath,
+    fileName: path.basename(filePath),
+    base64: buf.toString('base64'),
+  };
+});
+
+ipcMain.handle('rfg:open-path-external', async (_event, filePath) => {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  await shell.openPath(filePath);
+  return true;
 });

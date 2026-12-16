@@ -12,6 +12,7 @@ import { loadHtmlImage, runOfflineOcrDetailed } from '../utils/offlineOcr';
 
 interface DocumentImportModalProps {
   hasActiveTable?: boolean;
+  initialExternalFile?: File | null;
   onInsertBlocks: (blocks: DocBlock[], mode: 'insert' | 'replace') => void;
   onInsertIntoActiveTable?: (table: TableBlock) => void;
   onClose: () => void;
@@ -26,6 +27,7 @@ interface CropRect {
 
 export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
   hasActiveTable = false,
+  initialExternalFile = null,
   onInsertBlocks,
   onInsertIntoActiveTable,
   onClose,
@@ -54,6 +56,7 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
   const [cropRect, setCropRect] = useState<CropRect | null>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const autoLoadedFileRef = useRef<File | null>(null);
 
   // Redraw interactive crop canvas whenever source or cropRect changes
   useEffect(() => {
@@ -143,6 +146,13 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
       setIsProcessing(false);
     }
   };
+
+  useEffect(() => {
+    if (initialExternalFile && autoLoadedFileRef.current !== initialExternalFile) {
+      autoLoadedFileRef.current = initialExternalFile;
+      void handleFile(initialExternalFile);
+    }
+  });
 
   const handlePasteEvent = async (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;

@@ -13,6 +13,9 @@ interface DesktopBridge {
     localPayload: string
   ) => Promise<{ targetFile: string; remoteContent: string | null }>;
   onOpenedFile?: (cb: (payload: { filePath: string; content: string }) => void) => void;
+  onOpenedExternalFile?: (cb: (payload: { filePath: string; fileName: string; base64: string }) => void) => void;
+  openExternalFileDialog?: () => Promise<{ filePath: string; fileName: string; base64: string } | null>;
+  openPathWithSystemApp?: (filePath: string) => Promise<boolean>;
 }
 
 declare global {
