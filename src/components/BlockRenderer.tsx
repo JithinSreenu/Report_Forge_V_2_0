@@ -59,6 +59,7 @@ interface BlockRendererProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onTransferToPageAtPoint?: (blockId: string, clientX: number, clientY: number) => boolean;
+  onSplitTableIntoTwoParts?: (tableId: string, splitAtRowIndex: number) => void;
 }
 
 export const BlockRenderer: React.FC<BlockRendererProps> = ({
@@ -93,6 +94,7 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
   onUndo,
   onRedo,
   onTransferToPageAtPoint,
+  onSplitTableIntoTwoParts,
 }) => {
   const startTextResize = (
     e: React.MouseEvent,
@@ -492,6 +494,22 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
         >
           {isSel && (
             <div className="text-resize-mini-bar no-print" onClick={(e) => e.stopPropagation()}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, cursor: 'pointer' }} title="Toggle numbering prefix (1., 1.1) for this heading">
+                <input
+                  type="checkbox"
+                  checked={Boolean(block.numberless)}
+                  onChange={(e) => onUpdateBlock({ ...block, numberless: e.target.checked })}
+                />
+                No-#
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, cursor: 'pointer' }} title="Include this heading in Automatic Index (TOC)">
+                <input
+                  type="checkbox"
+                  checked={block.includeInIndex !== false}
+                  onChange={(e) => onUpdateBlock({ ...block, includeInIndex: e.target.checked })}
+                />
+                In Index
+              </label>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -808,6 +826,7 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
             onUndo={onUndo}
             onRedo={onRedo}
             onTransferToPageAtPoint={onTransferToPageAtPoint}
+            onSplitTableIntoTwoParts={onSplitTableIntoTwoParts}
           />
         </div>
       );

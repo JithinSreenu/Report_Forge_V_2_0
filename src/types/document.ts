@@ -86,6 +86,10 @@ export interface ReportDefaults {
   tableHeaderColor: string;
   tableHeaderFontSize: number; // standard pt size for all table headers
   tableBodyFontSize: number; // standard pt size for table cells
+  /** Optional constant table format/size rule across all non-exempt tables */
+  enforceUniformTables?: boolean;
+  /** Lock the constant table rule so it cannot be accidentally altered */
+  uniformTableFormatLocked?: boolean;
 }
 
 export interface WatermarkConfig {
@@ -107,6 +111,8 @@ export interface PageSetup {
   size: PageSizeKey;
   customSizeMm?: { width: number; height: number };
   orientation: PageOrientation;
+  /** Optional per-physical-page orientation overrides (1-based physicalPage -> orientation) */
+  pageOrientationOverrides?: Record<number, PageOrientation>;
   marginPreset: MarginPreset;
   margins: PageMarginsMm;
   pageNumbers: PageNumberConfig;
@@ -212,6 +218,10 @@ export interface HeadingBlock {
   color?: string;
   widthPx?: number | null;
   scaleFontOnResize?: boolean;
+  /** True = omit automatic numbering prefix (1., 1.1) even when auto-numbering is enabled */
+  numberless?: boolean;
+  /** False = exclude this heading from Automatic Index generation */
+  includeInIndex?: boolean;
 }
 
 export interface ParagraphBlock {
@@ -249,6 +259,10 @@ export interface TableBlock {
   heightPx?: number | null;
   scaleFontOnResize?: boolean;
   keepOnSinglePage?: boolean;
+  /** Exception override when global "Constant All Table Format & Size" is active */
+  exemptFromUniformFormat?: boolean;
+  /** Per-split-slice independent move offsets (sliceStartRow -> offset) when table splits across pages */
+  splitPartOffsets?: Record<number, { x: number; y: number }>;
   align?: CellAlign;
   freePosition?: boolean;
   offsetX?: number;
@@ -415,6 +429,8 @@ export interface ReportDocument {
   id: string;
   title: string;
   updatedAt: string;
+  /** Configured physical page number after which the Index is inserted on Finalize / Complete */
+  indexAfterPage?: number;
   defaults: ReportDefaults;
   pageSetup: PageSetup;
   blocks: DocBlock[];

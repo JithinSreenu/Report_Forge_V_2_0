@@ -1,6 +1,9 @@
 # ReportForge — Standard Report Studio (Web, Standalone HTML & Desktop `.exe`)
 
-Paginated MS Office-style report builder with Automatic Index (TOC), Page Number & Header/Footer Page Ranges, Excel Formulas (including cross-table `=T1.D6`), Tri-state Checkboxes (`✓`/`✗`/`☐`), Resizable Text Boxes, Draggable Figures/Stamps, Drawable Signatures, Classified Template Library (`C32`, `C25`, `CUSCE`, `CUSCE-FT`), Batch Report Generation, and 100% Offline Intelligent OCR.
+Paginated MS Office-style report builder with **Print Preview Studio & Pre-Flight Audit**, Deferred Index Insertion (`Complete & Index`), Numberless Headings & per-heading Index toggles, Mixed Portrait/Landscape page orientations, Optional Uniform Table Format Lock + Exceptions, Independently Movable Split Tables, Draggable Page Reordering, Clean Word (`.doc`) & Excel (`.xls`) Exports, Unsaved Changes Save/Discard Guard, Excel Formulas (including cross-table `=T1.D6`), Tri-state Checkboxes (`✓`/`✗`/`☐`), Resizable Text Boxes, Draggable Figures/Stamps, Drawable Signatures, Classified Template Library (`C32`, `C25`, `CUSCE`, `CUSCE-FT`), Batch Report Generation, and 100% Offline Vision OCR & PDF Extraction.
+
+## Download Windows Installer
+- See [DOWNLOAD.md](./DOWNLOAD.md) or download directly: [ReportForge-Setup.exe (Google Drive)](https://drive.google.com/file/d/1EgzNl8uJRmKEyl4cVWHguBOMZVoL8KdM/view?usp=drivesdk)
 
 ## Quick Scripts
 - `npm run dev` — Run local development server
@@ -14,5 +17,6 @@ To package the offline `.exe` installer and portable executable (when `electron`
 ```bash
 npm install --save-dev electron electron-builder
 npm run build:exe
+npm run build:installer
 ```
-This builds `dist/`, wraps [electron/main.cjs](./electron/main.cjs) and [electron/preload.cjs](./electron/preload.cjs), registers `.rfg` file associations, and enables native LAN/USB shared folder template auto-sync.
+This builds `dist/`, wraps [electron/main.cjs](./electron/main.cjs) and [electron/preload.cjs](./electron/preload.cjs), registers `.rfg` file associations, supports direct `printToPDF`, and enables native LAN/USB shared folder template auto-sync.

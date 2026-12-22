@@ -84,6 +84,14 @@ export function getPageDimensionsMm(
     : { widthMm: base.height, heightMm: base.width };
 }
 
+export function getPageGeometryPxForPage(setup: PageSetup, physicalPage: number): PageGeometryPx {
+  const effectiveOrientation = setup.pageOrientationOverrides?.[physicalPage] ?? setup.orientation;
+  if (effectiveOrientation === setup.orientation) {
+    return getPageGeometryPx(setup);
+  }
+  return getPageGeometryPx({ ...setup, orientation: effectiveOrientation });
+}
+
 export function getPageGeometryPx(setup: PageSetup): PageGeometryPx {
   const { widthMm, heightMm } = getPageDimensionsMm(setup.size, setup.orientation, setup.customSizeMm);
   const widthPx = Math.round(widthMm * PX_PER_MM);
@@ -255,10 +263,15 @@ const BLOCK_GAP_PX = 10;
 export function paginateBlocks(
   blocks: DocBlock[],
   measurements: BlockMeasurements,
-  contentHeightPx: number
+  contentHeightPxOrGetter: number | ((physicalPage: number) => number)
 ): PaginatedPage[] {
   const pages: PaginatedPage[] = [{ pageIndex: 0, physicalPage: 1, slices: [] }];
   let currentUsed = 0;
+
+  const getCurMaxH = () =>
+    typeof contentHeightPxOrGetter === 'function'
+      ? contentHeightPxOrGetter(pages[pages.length - 1].physicalPage)
+      : contentHeightPxOrGetter;
 
   const startNewPage = () => {
     const idx = pages.length;
@@ -269,9 +282,10 @@ export function paginateBlocks(
   const currentPage = () => pages[pages.length - 1];
 
   const getFallbackHeight = (b: DocBlock): number => {
+    const maxH = getCurMaxH();
     switch (b.type) {
       case 'cover':
-        return Math.min(contentHeightPx, 680);
+        return Math.min(maxH, 680);
       case 'toc':
         return 220;
       case 'heading':
@@ -313,9 +327,10 @@ export function paginateBlocks(
       const tm = measurements.tables[block.id];
       const totalMeasured = measurements.heights[block.id] ?? getFallbackHeight(block);
       const keepSingle = block.keepOnSinglePage !== false;
+      const curPageH = getCurMaxH();
 
-      if (!tm || totalMeasured <= contentHeightPx - currentUsed || (keepSingle && totalMeasured <= contentHeightPx)) {
-        if (currentPage().slices.length > 0 && currentUsed + totalMeasured > contentHeightPx) {
+      if (!tm || totalMeasured <= curPageH - currentUsed || (keepSingle && totalMeasured <= curPageH)) {
+        if (currentPage().slices.length > 0 && currentUsed + totalMeasured > curPageH) {
           startNewPage();
         }
         currentPage().slices.push({ blockId: block.id });
@@ -330,7 +345,7 @@ export function paginateBlocks(
 
       // If not even header + 1 body row fits on current page, push start of table to new page
       const firstRowH = tm.rowHeights[startRow] ?? 32;
-      if (currentPage().slices.length > 0 && currentUsed + captionH + headerH + firstRowH > contentHeightPx) {
+      if (currentPage().slices.length > 0 && currentUsed + captionH + headerH + firstRowH > getCurMaxH()) {
         startNewPage();
       }
 
@@ -345,6 +360,7 @@ export function paginateBlocks(
       }
 
       while (r < block.rows.length) {
+        const sliceMaxH = getCurMaxH();
         const overhead = (isFirstSlice ? captionH : 0) + headerH + 8;
         let usedInSlice = overhead;
         const sliceStart = r;
@@ -359,12 +375,12 @@ export function paginateBlocks(
           for (let idx = r; idx < groupEnd; idx++) {
             rh += tm.rowHeights[idx] ?? 32;
           }
-          if (r > sliceStart && currentUsed + usedInSlice + rh > contentHeightPx) {
+          if (r > sliceStart && currentUsed + usedInSlice + rh > sliceMaxH) {
             break;
           }
           usedInSlice += rh;
           r = groupEnd;
-          if (currentUsed + usedInSlice > contentHeightPx) {
+          if (currentUsed + usedInSlice > sliceMaxH) {
             break;
           }
         }
@@ -388,9 +404,10 @@ export function paginateBlocks(
     if (block.type === 'toc') {
       const tocM = measurements.tocs?.[block.id];
       const totalMeasured = measurements.heights[block.id] ?? getFallbackHeight(block);
+      const curPageH = getCurMaxH();
 
-      if (!tocM || tocM.rowHeights.length === 0 || totalMeasured <= contentHeightPx - currentUsed) {
-        if (currentPage().slices.length > 0 && currentUsed + totalMeasured > contentHeightPx) {
+      if (!tocM || tocM.rowHeights.length === 0 || totalMeasured <= curPageH - currentUsed) {
+        if (currentPage().slices.length > 0 && currentUsed + totalMeasured > curPageH) {
           startNewPage();
         }
         currentPage().slices.push({ blockId: block.id });
@@ -399,25 +416,26 @@ export function paginateBlocks(
       }
 
       const firstRowH = tocM.rowHeights[0] ?? 24;
-      if (currentPage().slices.length > 0 && currentUsed + tocM.titleHeight + firstRowH > contentHeightPx) {
+      if (currentPage().slices.length > 0 && currentUsed + tocM.titleHeight + firstRowH > getCurMaxH()) {
         startNewPage();
       }
 
       let eIdx = 0;
       let isFirstSlice = true;
       while (eIdx < tocM.rowHeights.length) {
+        const sliceMaxH = getCurMaxH();
         const overhead = (isFirstSlice ? tocM.titleHeight + 8 : 8);
         let usedInSlice = overhead;
         const sliceStart = eIdx;
 
         while (eIdx < tocM.rowHeights.length) {
           const rh = tocM.rowHeights[eIdx] ?? 24;
-          if (eIdx > sliceStart && currentUsed + usedInSlice + rh > contentHeightPx) {
+          if (eIdx > sliceStart && currentUsed + usedInSlice + rh > sliceMaxH) {
             break;
           }
           usedInSlice += rh;
           eIdx++;
-          if (currentUsed + usedInSlice > contentHeightPx) {
+          if (currentUsed + usedInSlice > sliceMaxH) {
             break;
           }
         }
@@ -449,13 +467,13 @@ export function paginateBlocks(
               (measurements.tables[nextBlock.id]?.rowHeights[nextBlock.hasHeaderRow ? 1 : 0] ?? 34) +
               20
             : measurements.heights[nextBlock.id] ?? getFallbackHeight(nextBlock);
-        if (currentUsed + h + BLOCK_GAP_PX + Math.min(nextH, 120) > contentHeightPx) {
+        if (currentUsed + h + BLOCK_GAP_PX + Math.min(nextH, 120) > getCurMaxH()) {
           startNewPage();
         }
       }
     }
 
-    if (currentPage().slices.length > 0 && currentUsed + h > contentHeightPx) {
+    if (currentPage().slices.length > 0 && currentUsed + h > getCurMaxH()) {
       startNewPage();
     }
 
@@ -465,7 +483,7 @@ export function paginateBlocks(
     // Cover block naturally takes page 1 unless explicitly stacked with tiny content
     if (block.type === 'cover' && i < blocks.length - 1 && blocks[i + 1].type !== 'pagebreak') {
       // Only keep on same page if very compact; standard cover (>450px) gets its own page or waits for pagebreak
-      if (h > contentHeightPx * 0.65) {
+      if (h > getCurMaxH() * 0.65) {
         startNewPage();
       }
     }
@@ -502,6 +520,7 @@ export function computeHeadingNumbers(
 
   for (const b of blocks) {
     if (b.type !== 'heading') continue;
+    if (b.numberless) continue;
     if (b.level === 1) {
       c1++;
       c2 = 0;
@@ -547,6 +566,7 @@ export function computeTocEntries(
     if (b.type !== 'heading') continue;
     const hb = b as HeadingBlock;
     if (hb.level > maxLevel) continue;
+    if (hb.includeInIndex === false) continue;
     const physicalPage = blockPageMap.get(hb.id) ?? 1;
 
     // Compute clean page number for the TOC entry
@@ -626,6 +646,7 @@ export function getTocEntriesForBlock(
       if (!allowedIds.has(b.id)) continue;
       const physicalPage = blockPageMap.get(b.id) ?? 1;
       if (b.type === 'heading') {
+        if (b.includeInIndex === false) continue;
         entries.push({
           blockId: b.id,
           level: b.level,
@@ -659,6 +680,63 @@ export function getTocEntriesForBlock(
   }
 
   return computeTocEntries(blocks, pages, defaults, pageNumberConfig, tocBlock.maxLevel, tocPhysicalPages);
+}
+
+export function reorderPagesInBlocks(
+  blocks: DocBlock[],
+  pages: PaginatedPage[],
+  sourcePhysicalPage: number,
+  targetPhysicalPage: number,
+  makePageBreakId: () => string
+): DocBlock[] {
+  if (sourcePhysicalPage === targetPhysicalPage) return blocks;
+  const srcPage = pages.find((p) => p.physicalPage === sourcePhysicalPage);
+  const tgtPage = pages.find((p) => p.physicalPage === targetPhysicalPage);
+  if (!srcPage || !tgtPage || srcPage.slices.length === 0) return blocks;
+
+  const srcIds = new Set(srcPage.slices.map((s) => s.blockId));
+  const tgtFirstId = tgtPage.slices[0]?.blockId;
+  const tgtLastId = tgtPage.slices[tgtPage.slices.length - 1]?.blockId;
+  if (!tgtFirstId || !tgtLastId) return blocks;
+
+  const srcBlocks = blocks.filter((b) => srcIds.has(b.id) && b.type !== 'pagebreak');
+  if (srcBlocks.length === 0) return blocks;
+
+  // Remove moved source blocks + clean duplicate consecutive pagebreaks
+  const remaining: DocBlock[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (srcIds.has(b.id)) continue;
+    remaining.push(b);
+  }
+
+  const insertAfter = sourcePhysicalPage < targetPhysicalPage;
+  const anchorId = insertAfter ? tgtLastId : tgtFirstId;
+  let anchorIdx = remaining.findIndex((b) => b.id === anchorId);
+  if (anchorIdx < 0) anchorIdx = insertAfter ? remaining.length - 1 : 0;
+
+  const result = [...remaining];
+  if (insertAfter) {
+    const insertAt = anchorIdx + 1;
+    const prefixPb: DocBlock[] =
+      result[insertAt - 1]?.type !== 'pagebreak' ? [{ id: makePageBreakId(), type: 'pagebreak' }] : [];
+    const suffixPb: DocBlock[] =
+      insertAt < result.length && result[insertAt]?.type !== 'pagebreak'
+        ? [{ id: makePageBreakId(), type: 'pagebreak' }]
+        : [];
+    result.splice(insertAt, 0, ...prefixPb, ...srcBlocks, ...suffixPb);
+  } else {
+    const prefixPb: DocBlock[] =
+      anchorIdx > 0 && result[anchorIdx - 1]?.type !== 'pagebreak'
+        ? [{ id: makePageBreakId(), type: 'pagebreak' }]
+        : [];
+    const suffixPb: DocBlock[] =
+      result[anchorIdx]?.type !== 'pagebreak' ? [{ id: makePageBreakId(), type: 'pagebreak' }] : [];
+    result.splice(anchorIdx, 0, ...prefixPb, ...srcBlocks, ...suffixPb);
+  }
+
+  // Collapse adjacent pagebreaks cleanly
+  return result.filter((b, idx, arr) => !(b.type === 'pagebreak' && idx > 0 && arr[idx - 1].type === 'pagebreak'));
 }
 
 export function detectFreeMoveCollisions(

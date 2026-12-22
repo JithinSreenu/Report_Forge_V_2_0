@@ -53,8 +53,13 @@ textarea {
   body,
   #root {
     height: auto !important;
+    width: auto !important;
     overflow: visible !important;
     background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 
   * {
@@ -64,5 +69,18 @@ textarea {
 
   .no-print {
     display: none !important;
+  }
+
+  .editable-rich:empty::before,
+  .editable-rich[data-placeholder]:empty::before,
+  .editable-rich[data-placeholder]:empty:focus::before {
+    content: none !important;
+    display: none !important;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: transparent !important;
+    opacity: 0 !important;
   }
 }

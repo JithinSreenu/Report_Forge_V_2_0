@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 let mainWindow = null;
+let isDocumentDirty = false;
+let allowForceClose = false;
 
 function dispatchOpenedFile(targetWin, filePath) {
   if (!targetWin || !filePath || !fs.existsSync(filePath)) return;
@@ -57,12 +59,55 @@ function createWindow(fileToOpen) {
   const distHtml = path.join(__dirname, '..', 'dist', 'index.html');
   mainWindow.loadFile(distHtml);
 
+  mainWindow.on('close', async (e) => {
+    if (allowForceClose || !isDocumentDirty) return;
+    e.preventDefault();
+    const res = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      buttons: ['Save .RFG & Close', 'Discard Changes & Close', 'Cancel'],
+      defaultId: 0,
+      cancelId: 2,
+      title: 'Unsaved Changes',
+      message: 'Save changes to your report before closing ReportForge Studio?',
+      detail: 'Your document has unsaved edits. Save your .rfg file or discard changes explicitly.',
+    });
+    if (res.response === 1) {
+      allowForceClose = true;
+      isDocumentDirty = false;
+      mainWindow.close();
+    } else if (res.response === 0) {
+      mainWindow.webContents.send('rfg:save-before-close');
+    }
+  });
+
   if (fileToOpen && fs.existsSync(fileToOpen)) {
     mainWindow.webContents.once('did-finish-load', () => {
       dispatchOpenedFile(mainWindow, fileToOpen);
     });
   }
 }
+
+ipcMain.on('rfg:set-dirty-state', (_event, dirty) => {
+  isDocumentDirty = Boolean(dirty);
+});
+
+ipcMain.handle('rfg:save-file-dialog', async (_event, { defaultFileName, content }) => {
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save ReportForge Document (.rfg)',
+    defaultPath: defaultFileName || 'report.rfg',
+    filters: [{ name: 'ReportForge Document', extensions: ['rfg', 'json'] }],
+  });
+  if (res.canceled || !res.filePath) return null;
+  fs.writeFileSync(res.filePath, content, 'utf8');
+  isDocumentDirty = false;
+  return res.filePath;
+});
+
+ipcMain.on('rfg:confirm-close-now', () => {
+  allowForceClose = true;
+  isDocumentDirty = false;
+  mainWindow?.close();
+});
 
 app.whenReady().then(() => {
   const cliFile = extractCliFilePath(process.argv.slice(1));
@@ -133,4 +178,21 @@ ipcMain.handle('rfg:open-path-external', async (_event, filePath) => {
   if (!filePath || !fs.existsSync(filePath)) return false;
   await shell.openPath(filePath);
   return true;
+});
+
+ipcMain.handle('rfg:save-pdf', async (_event, { defaultFileName }) => {
+  if (!mainWindow) return null;
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save High-Fidelity PDF',
+    defaultPath: defaultFileName || 'report.pdf',
+    filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+  });
+  if (res.canceled || !res.filePath) return null;
+  const pdfBuffer = await mainWindow.webContents.printToPDF({
+    printBackground: true,
+    preferCSSPageSize: true,
+    margins: { top: 0, bottom: 0, left: 0, right: 0 },
+  });
+  fs.writeFileSync(res.filePath, pdfBuffer);
+  return res.filePath;
 });

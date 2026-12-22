@@ -83,6 +83,7 @@ import {
   mergeTableCells,
   moveTableColumn,
   moveTableRow,
+  nextId,
   normalizeCellRange,
   shiftTableCell,
   splitTableCell,
@@ -119,6 +120,8 @@ interface RibbonToolbarProps {
   onSetSwapPendingCell?: (sel: ActiveCellSelection | null) => void;
   formatPainterActive?: boolean;
   onToggleFormatPainter?: () => void;
+  totalPagesCount?: number;
+  activePhysicalPage?: number;
 }
 
 export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
@@ -148,8 +151,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onSetSwapPendingCell,
   formatPainterActive = false,
   onToggleFormatPainter,
+  totalPagesCount = 1,
+  activePhysicalPage = 1,
 }) => {
   const [selectionFontPt, setSelectionFontPt] = useState<number | null>(null);
+  const [orientFromPg, setOrientFromPg] = useState(1);
+  const [orientToPg, setOrientToPg] = useState(1);
   const [showTextColors, setShowTextColors] = useState(false);
   const [showHighlights, setShowHighlights] = useState(false);
   const [showTablePicker, setShowTablePicker] = useState(false);
@@ -808,6 +815,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               />
               Auto-Number Headings
             </label>
+            <button
+              type="button"
+              className="tool-btn"
+              title="Insert Numberless Heading (excluded from 1., 1.1 auto-numbering)"
+              onClick={() =>
+                onInsertBlock({
+                  id: nextId('h'),
+                  type: 'heading',
+                  level: 1,
+                  html: 'Numberless Heading',
+                  align: 'left',
+                  numberless: true,
+                  includeInIndex: true,
+                })
+              }
+            >
+              + No-# H1
+            </button>
             <button
               type="button"
               className="tool-btn"
@@ -1726,6 +1751,53 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </div>
 
               <div className="ribbon-group">
+                <label
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: doc.defaults.uniformTableFormatLocked ? 'not-allowed' : 'pointer', fontWeight: 600 }}
+                  title="Optional: Force all tables (except marked Exceptions) to share constant format & width"
+                >
+                  <input
+                    type="checkbox"
+                    disabled={Boolean(doc.defaults.uniformTableFormatLocked)}
+                    checked={Boolean(doc.defaults.enforceUniformTables)}
+                    onChange={(e) =>
+                      onChangeDoc((prev) => ({
+                        ...prev,
+                        defaults: { ...prev.defaults, enforceUniformTables: e.target.checked },
+                      }))
+                    }
+                  />
+                  Constant All Tables
+                </label>
+                <label
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: 'pointer', color: doc.defaults.uniformTableFormatLocked ? '#b45309' : undefined }}
+                  title="Lock Constant Table Format rule so it cannot be changed accidentally"
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(doc.defaults.uniformTableFormatLocked)}
+                    onChange={(e) =>
+                      onChangeDoc((prev) => ({
+                        ...prev,
+                        defaults: { ...prev.defaults, uniformTableFormatLocked: e.target.checked },
+                      }))
+                    }
+                  />
+                  <Lock size={11} /> Lock Rule
+                </label>
+                {doc.defaults.enforceUniformTables && (
+                  <label
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: doc.defaults.uniformTableFormatLocked ? 'not-allowed' : 'pointer', color: activeTable.exemptFromUniformFormat ? '#b45309' : '#334155' }}
+                    title="Exception: Allow this specific table to use custom format & size even when Constant All Tables is enabled"
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={Boolean(doc.defaults.uniformTableFormatLocked)}
+                      checked={Boolean(activeTable.exemptFromUniformFormat)}
+                      onChange={(e) => onUpdateActiveBlock({ ...activeTable, exemptFromUniformFormat: e.target.checked })}
+                    />
+                    Table Exception
+                  </label>
+                )}
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: 'pointer' }}>
                   <input
                     type="checkbox"
@@ -1953,17 +2025,103 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             <select
               className="tool-select"
+              title="All Pages Base Orientation (Together)"
               value={doc.pageSetup.orientation}
-              onChange={(e) =>
+              onChange={(e) => {
+                const ori = e.target.value as PageOrientation;
                 onChangeDoc((prev) => ({
                   ...prev,
-                  pageSetup: { ...prev.pageSetup, orientation: e.target.value as PageOrientation },
-                }))
+                  pageSetup: {
+                    ...prev.pageSetup,
+                    orientation: ori,
+                    pageOrientationOverrides: undefined,
+                  },
+                }));
+              }}
+            >
+              <option value="portrait">All: Portrait</option>
+              <option value="landscape">All: Landscape</option>
+            </select>
+
+            <button
+              type="button"
+              className="tool-btn"
+              title={`Flip Current Page (P${activePhysicalPage}) Orientation Independently`}
+              onClick={() =>
+                onChangeDoc((prev) => {
+                  const curOverrides = { ...(prev.pageSetup.pageOrientationOverrides ?? {}) };
+                  const cur = curOverrides[activePhysicalPage] ?? prev.pageSetup.orientation;
+                  curOverrides[activePhysicalPage] = cur === 'portrait' ? 'landscape' : 'portrait';
+                  return {
+                    ...prev,
+                    pageSetup: { ...prev.pageSetup, pageOrientationOverrides: curOverrides },
+                  };
+                })
               }
             >
-              <option value="portrait">Portrait</option>
-              <option value="landscape">Landscape</option>
-            </select>
+              Flip P{activePhysicalPage}
+            </button>
+
+            <span className="ribbon-label" title="Apply orientation from page X to page Y">Pg Range:</span>
+            <input
+              type="number"
+              min={1}
+              max={Math.max(1, totalPagesCount)}
+              className="tool-input"
+              style={{ width: 44 }}
+              title="Start Page X"
+              value={orientFromPg}
+              onChange={(e) => setOrientFromPg(Math.max(1, Number(e.target.value) || 1))}
+            />
+            <span style={{ fontSize: 11 }}>-</span>
+            <input
+              type="number"
+              min={1}
+              max={Math.max(1, totalPagesCount)}
+              className="tool-input"
+              style={{ width: 44 }}
+              title="End Page Y"
+              value={orientToPg}
+              onChange={(e) => setOrientToPg(Math.max(1, Number(e.target.value) || 1))}
+            />
+            <button
+              type="button"
+              className="tool-btn"
+              title="Set pages X to Y as Landscape"
+              onClick={() =>
+                onChangeDoc((prev) => {
+                  const from = Math.max(1, Math.min(orientFromPg, orientToPg));
+                  const to = Math.max(from, Math.max(orientFromPg, orientToPg));
+                  const curOverrides = { ...(prev.pageSetup.pageOrientationOverrides ?? {}) };
+                  for (let p = from; p <= to; p++) curOverrides[p] = 'landscape';
+                  return {
+                    ...prev,
+                    pageSetup: { ...prev.pageSetup, pageOrientationOverrides: curOverrides },
+                  };
+                })
+              }
+            >
+              Land X–Y
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              title="Set pages X to Y as Portrait"
+              onClick={() =>
+                onChangeDoc((prev) => {
+                  const from = Math.max(1, Math.min(orientFromPg, orientToPg));
+                  const to = Math.max(from, Math.max(orientFromPg, orientToPg));
+                  const curOverrides = { ...(prev.pageSetup.pageOrientationOverrides ?? {}) };
+                  for (let p = from; p <= to; p++) curOverrides[p] = 'portrait';
+                  return {
+                    ...prev,
+                    pageSetup: { ...prev.pageSetup, pageOrientationOverrides: curOverrides },
+                  };
+                })
+              }
+            >
+              Port X–Y
+            </button>
 
             <span className="ribbon-label">Margins:</span>
             <select

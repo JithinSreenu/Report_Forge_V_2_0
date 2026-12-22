@@ -3,13 +3,17 @@ import { convertHtmlToBlocks, convertRawTextToBlocks } from '../documentImporter
 import { detectAutoRange, extractReferencedCellKeys, filterFormulaCatalog } from '../formulaCatalog';
 import { evaluateCellValidation, evaluateTable, shiftFormulaReferences } from '../formulaEngine';
 import {
+  computeHeadingNumbers,
   computePageNumberLabel,
+  computeTocEntries,
   detectFreeMoveCollisions,
   getPageDimensionsMm,
   getPageGeometryPx,
+  getPageGeometryPxForPage,
   getTocEntriesForBlock,
   getTocPhysicalPages,
   paginateBlocks,
+  reorderPagesInBlocks,
   shouldRenderHeaderFooterBand,
 } from '../paginationEngine';
 import { buildTableFromVisionGrid, cluster1DLines, reconstructMixedLayoutWithVisionGrid } from '../visionTableOcr';
@@ -32,10 +36,13 @@ import {
   moveTableColumn,
   moveTableRow,
   shiftTableCell,
+  splitTableBlockIntoTwo,
   splitTableCell,
   swapTableCells,
 } from '../tableOps';
-import { createStandardReportDocument } from '../../data/defaultReport';
+import { createPureBlankPageDocument, createStandardReportDocument } from '../../data/defaultReport';
+import { buildExcelWorkbookXml } from '../exportHelpers';
+import { parsePageRange, runPreFlightChecks } from '../printHelpers';
 import {
   DEFAULT_TEMPLATE_CLASSES,
   addTemplateClass,
@@ -561,10 +568,10 @@ describe('Vision Table Grid Reconstruction & Free-Move Collision Detection', () 
     expect(warnings.some((w) => w.includes('Free-moved table offset'))).toBe(true);
   });
 
-  it('keeps complete tables on a single page, breaks long TOC across pages, hides page numbers on Index page, and supports manual/locked Index', () => {
+  it('defers TOC creation on initial report, keeps single-page tables intact, breaks long TOC across pages, and supports manual/locked Index', () => {
     const doc = createStandardReportDocument();
     const toc = doc.blocks.find((b) => b.type === 'toc');
-    expect(toc).toBeDefined();
+    expect(toc).toBeUndefined();
 
     // 1. Single-page table keep test: paragraph (500px) + table (300px, fits in 700px full page) -> table moves intact to page 2 without splitting
     const pBig = {
@@ -650,5 +657,106 @@ describe('Vision Table Grid Reconstruction & Free-Move Collision Detection', () 
     if (mixed[1].type === 'table') {
       expect(mixed[1].rows[1][1].raw).toBe('98.5');
     }
+  });
+
+  it('supports numberless headings, per-heading index exclusion, mixed page orientations, split table separation, page reorder, and pure blank template', () => {
+    const blank = createPureBlankPageDocument();
+    expect(blank.blocks.some((b) => b.type === 'toc')).toBe(false);
+    expect(blank.blocks.length).toBe(1);
+
+    const h1 = { id: 'h_num1', type: 'heading' as const, level: 1 as const, html: 'Numbered One', align: 'left' as const };
+    const hNoNum = {
+      id: 'h_nonum',
+      type: 'heading' as const,
+      level: 1 as const,
+      html: 'Unnumbered Preamble',
+      align: 'left' as const,
+      numberless: true,
+      includeInIndex: false,
+    };
+    const h2 = { id: 'h_num2', type: 'heading' as const, level: 1 as const, html: 'Numbered Two', align: 'left' as const };
+    const nums = computeHeadingNumbers([h1, hNoNum, h2], true);
+    expect(nums['h_num1']).toBe('1.');
+    expect(nums['h_nonum']).toBeUndefined();
+    expect(nums['h_num2']).toBe('2.');
+
+    const doc = createStandardReportDocument();
+    doc.pageSetup.pageOrientationOverrides = { 2: 'landscape' };
+    const g1 = getPageGeometryPxForPage(doc.pageSetup, 1);
+    const g2 = getPageGeometryPxForPage(doc.pageSetup, 2);
+    expect(g2.widthPx).toBeGreaterThan(g2.heightPx);
+    expect(g1.heightPx).toBeGreaterThan(g1.widthPx);
+
+    const pagesMix = paginateBlocks(
+      [h1, { id: 'pb1', type: 'pagebreak' as const }, hNoNum, h2],
+      { heights: { h_num1: 40, h_nonum: 40, h_num2: 40 }, tables: {} },
+      (pg) => getPageGeometryPxForPage(doc.pageSetup, pg).contentHeightPx
+    );
+    expect(pagesMix.length).toBe(2);
+
+    const tocAuto = computeTocEntries([h1, hNoNum, h2], pagesMix, doc.defaults, doc.pageSetup.pageNumbers);
+    expect(tocAuto.map((e) => e.blockId)).toEqual(['h_num1', 'h_num2']);
+
+    // Split a 5-row table cleanly into two independent tables preserving header row
+    const tbl = createTableBlock(5, 3, { caption: 'Main Matrix', headers: ['ColA', 'ColB', 'ColC'] });
+    tbl.rows[1][0].raw = 'R1';
+    tbl.rows[3][0].raw = 'R3';
+    const parts = splitTableBlockIntoTwo(tbl, 3);
+    expect(parts).not.toBeNull();
+    if (parts) {
+      expect(parts[0].rows.length).toBe(3); // Header + R1, R2
+      expect(parts[1].rows.length).toBe(3); // Repeated Header + R3, R4
+      expect(parts[1].rows[0][0].raw).toBe('ColA');
+      expect(parts[1].rows[1][0].raw).toBe('R3');
+    }
+
+    // Reorder Page 2 before Page 1
+    const reordered = reorderPagesInBlocks(
+      [h1, { id: 'pb_re', type: 'pagebreak' as const }, h2],
+      [
+        { pageIndex: 0, physicalPage: 1, slices: [{ blockId: 'h_num1' }] },
+        { pageIndex: 1, physicalPage: 2, slices: [{ blockId: 'h_num2' }] },
+      ],
+      2,
+      1,
+      () => 'pb_new'
+    );
+    const nonPbIds = reordered.filter((b) => b.type !== 'pagebreak').map((b) => b.id);
+    expect(nonPbIds).toEqual(['h_num2', 'h_num1']);
+  });
+
+  it('parses custom print ranges, audits pre-flight issues, and exports merged/captioned Excel XML', () => {
+    expect(parsePageRange('', 5)).toBeNull();
+    expect(Array.from(parsePageRange('1, 3-4, 99', 5) ?? [])).toEqual([1, 3, 4]);
+    expect(Array.from(parsePageRange('4-2', 5) ?? [])).toEqual([2, 3, 4]);
+
+    const doc = createPureBlankPageDocument();
+    doc.pageSetup.pageOrientationOverrides = { 2: 'landscape' };
+    const h1 = { id: 'pf_h1', type: 'heading' as const, level: 1 as const, html: 'Sec A', align: 'left' as const };
+    const h2 = { id: 'pf_h2', type: 'heading' as const, level: 1 as const, html: 'Sec B', align: 'left' as const };
+    const tbl = createTableBlock(3, 3, { caption: 'Budget: Q4/2026' });
+    tbl.rows[1][0].raw = '10';
+    tbl.rows[1][1].raw = '=1/0';
+    const merged = mergeTableCells(tbl, { blockId: tbl.id, startRow: 2, startCol: 0, endRow: 2, endCol: 1 });
+    doc.blocks.push(h1, h2, merged);
+
+    const issues = runPreFlightChecks(
+      doc,
+      [
+        { pageIndex: 0, physicalPage: 1, slices: [{ blockId: doc.blocks[0].id }] },
+        { pageIndex: 1, physicalPage: 2, slices: [{ blockId: 'pf_h1' }, { blockId: 'pf_h2' }, { blockId: merged.id }] },
+      ],
+      ['Header near top edge']
+    );
+    expect(issues.some((i) => i.severity === 'error' && i.title.includes('Formula error'))).toBe(true);
+    expect(issues.some((i) => i.severity === 'warning' && i.title.includes('appears blank'))).toBe(true);
+    expect(issues.some((i) => i.id === 'missing-toc')).toBe(true);
+    expect(issues.some((i) => i.id === 'mixed-orient')).toBe(true);
+
+    const xml = buildExcelWorkbookXml(doc);
+    expect(xml).not.toBeNull();
+    expect(xml).toContain('ss:Name="Budget Q42026"');
+    expect(xml).toContain('ss:MergeAcross="1"');
+    expect(xml).toContain('ss:StyleID="Header"');
   });
 });

@@ -56,6 +56,7 @@ interface TableBlockViewProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onTransferToPageAtPoint?: (blockId: string, clientX: number, clientY: number) => boolean;
+  onSplitTableIntoTwoParts?: (tableId: string, splitAtRowIndex: number) => void;
 }
 
 export const TableBlockView: React.FC<TableBlockViewProps> = ({
@@ -82,6 +83,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
   onUndo,
   onRedo,
   onTransferToPageAtPoint,
+  onSplitTableIntoTwoParts,
 }) => {
   const evaluated = useMemo(() => evaluateTable(block.rows, allTables), [allTables, block.rows]);
   const [editingCoord, setEditingCoord] = useState<{ row: number; col: number } | null>(null);
@@ -105,6 +107,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
   const inlineInputRef = useRef<HTMLTextAreaElement>(null);
   const cellDomRefs = useRef<Record<string, HTMLTableCellElement | null>>({});
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const isCommittingEditRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -171,8 +174,15 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
   }, [block.id, selectedRange]);
 
   const focusCellDom = (r: number, c: number) => {
+    const immediate = cellDomRefs.current[`${r}:${c}`];
+    if (immediate && document.activeElement !== immediate) {
+      immediate.focus({ preventScroll: true });
+    }
     requestAnimationFrame(() => {
-      cellDomRefs.current[`${r}:${c}`]?.focus();
+      const delayed = cellDomRefs.current[`${r}:${c}`];
+      if (delayed && document.activeElement !== delayed) {
+        delayed.focus({ preventScroll: true });
+      }
     });
   };
 
@@ -223,6 +233,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
   const startEditing = (r: number, c: number, initialOverride?: string) => {
     const cell = block.rows[r]?.[c];
     if (!cell || cell.kind === 'checkbox' || cell.mergedInto) return;
+    isCommittingEditRef.current = false;
     setEditingCoord({ row: r, col: c });
     setDraftValue(initialOverride !== undefined ? initialOverride : cell.raw);
     requestAnimationFrame(() => {
@@ -236,7 +247,11 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
   };
 
   const commitEdit = (r: number, c: number, moveNext?: 'down' | 'up' | 'right' | 'left') => {
-    updateCell(r, c, { raw: draftValue });
+    if (isCommittingEditRef.current) return;
+    isCommittingEditRef.current = true;
+    if ((block.rows[r]?.[c]?.raw ?? '') !== draftValue) {
+      updateCell(r, c, { raw: draftValue });
+    }
     setEditingCoord(null);
     if (moveNext) {
       const target = findNextVisibleCell(block, r, c, moveNext);
@@ -246,11 +261,14 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         const nextTbl = insertTableRow({ ...block, rows: block.rows.map((row, ri) => ri === r ? row.map((cl, ci) => ci === c ? { ...cl, raw: draftValue } : cl) : row) }, 'last', r);
         onUpdateBlock(nextTbl);
         onSelectCell({ blockId: block.id, row: r + 1, col: 0 });
-        requestAnimationFrame(() => cellDomRefs.current[`${r + 1}:0`]?.focus());
+        focusCellDom(r + 1, 0);
       } else {
         focusCellDom(r, c);
       }
     }
+    requestAnimationFrame(() => {
+      isCommittingEditRef.current = false;
+    });
   };
 
   const applyFormulaSuggestion = (template: string) => {
@@ -495,13 +513,21 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
     window.addEventListener('mouseup', onUp);
   };
 
+  const isSplitContinuation =
+    rowStart !== undefined && rowStart > (block.hasHeaderRow ? 1 : 0);
+  const splitOffsetKey = rowStart ?? 0;
+  const activePartOffset = isSplitContinuation
+    ? block.splitPartOffsets?.[splitOffsetKey] ?? { x: 0, y: 0 }
+    : { x: block.offsetX ?? 0, y: block.offsetY ?? 0 };
+  const isUniformEnforced = Boolean(defaults.enforceUniformTables && !block.exemptFromUniformFormat);
+
   const startTableDragMove = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
     const startY = e.clientY;
-    const origX = block.offsetX ?? 0;
-    const origY = block.offsetY ?? 0;
+    const origX = activePartOffset.x;
+    const origY = activePartOffset.y;
     const pageContent = frameRef.current?.closest('.report-page-content') as HTMLElement | null;
     const contentRect = pageContent?.getBoundingClientRect();
     const tableRect = frameRef.current?.getBoundingClientRect();
@@ -513,18 +539,28 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         const maxDx = Math.max(0, contentRect.width - tableRect.width);
         nextX = Math.max(-24, Math.min(Math.round(maxDx + 24), nextX));
       }
-      onUpdateBlock({
-        ...block,
-        freePosition: true,
-        offsetX: nextX,
-        offsetY: nextY,
-      });
+      if (isSplitContinuation && rowStart !== undefined) {
+        onUpdateBlock({
+          ...block,
+          splitPartOffsets: {
+            ...(block.splitPartOffsets ?? {}),
+            [rowStart]: { x: nextX, y: nextY },
+          },
+        });
+      } else {
+        onUpdateBlock({
+          ...block,
+          freePosition: true,
+          offsetX: nextX,
+          offsetY: nextY,
+        });
+      }
     };
 
     const onUp = (ev: MouseEvent) => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
-      if (onTransferToPageAtPoint) {
+      if (!isSplitContinuation && onTransferToPageAtPoint) {
         onTransferToPageAtPoint(block.id, ev.clientX, ev.clientY);
       }
     };
@@ -545,7 +581,11 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
       onClick={() => setContextMenu(null)}
     >
       {showCaption && (!isMeasurement || block.caption || true) && (
-        <div className="report-table-caption" data-table-caption style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <div
+          className={`report-table-caption ${!block.caption.trim() ? 'no-print' : ''}`}
+          data-table-caption
+          style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+        >
           {isMeasurement ? (
             block.caption ? <span>{block.caption}</span> : <span style={{ display: 'inline-block', height: 18 }} />
           ) : (
@@ -555,7 +595,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                 value={block.caption}
                 placeholder="Optional table caption (click to add)..."
                 onChange={(e) => onUpdateBlock({ ...block, caption: e.target.value })}
-                className="cover-editable-input"
+                className={`cover-editable-input ${!block.caption.trim() ? 'no-print' : ''}`}
                 style={{
                   fontWeight: 600,
                   fontSize: '9.5pt',
@@ -591,6 +631,29 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                     />
                     Keep 1 Page
                   </label>
+                  {defaults.enforceUniformTables && (
+                    <label
+                      className="no-print"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 3,
+                        fontSize: 10.5,
+                        cursor: defaults.uniformTableFormatLocked ? 'not-allowed' : 'pointer',
+                        color: block.exemptFromUniformFormat ? '#b45309' : '#1e40af',
+                        fontWeight: 600,
+                      }}
+                      title="Exception: Opt this table out of the global constant Table Format & Size rule"
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={Boolean(defaults.uniformTableFormatLocked)}
+                        checked={Boolean(block.exemptFromUniformFormat)}
+                        onChange={(e) => onUpdateBlock({ ...block, exemptFromUniformFormat: e.target.checked })}
+                      />
+                      {block.exemptFromUniformFormat ? 'Exception (Custom)' : 'Uniform Format'}
+                    </label>
+                  )}
                   {(block.widthPx || block.heightPx || block.offsetX || block.offsetY) ? (
                     <button
                       type="button"
@@ -638,41 +701,74 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         className={`table-resize-frame ${(isBlockSelected || isSelectedBlock) && !isMeasurement ? 'selected-frame' : ''}`}
         style={{
           position: 'relative',
-          width: block.widthPx ? `${block.widthPx}px` : '100%',
+          width: !isUniformEnforced && block.widthPx ? `${block.widthPx}px` : '100%',
           maxWidth: '100%',
-          minHeight: block.heightPx ? `${block.heightPx}px` : undefined,
+          minHeight: !isUniformEnforced && block.heightPx ? `${block.heightPx}px` : undefined,
           transform:
-            block.freePosition && (block.offsetX || block.offsetY)
-              ? `translate(${block.offsetX ?? 0}px, ${block.offsetY ?? 0}px)`
+            activePartOffset.x || activePartOffset.y
+              ? `translate(${activePartOffset.x}px, ${activePartOffset.y}px)`
               : undefined,
-          zIndex: block.freePosition ? 8 : undefined,
+          zIndex: block.freePosition || activePartOffset.x || activePartOffset.y ? 8 : undefined,
         }}
       >
         {!isMeasurement && (isBlockSelected || isSelectedBlock) && (
           <div
             className="free-drag-pill no-print"
-            title="Drag freely within margins or onto another page"
-            onMouseDown={startTableDragMove}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
-            <Move size={10} /> Move Table
+            <span
+              title="Drag this table part independently within margins or onto another page"
+              onMouseDown={startTableDragMove}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'move' }}
+            >
+              <Move size={10} /> {isSplitContinuation ? 'Move Split Part' : 'Move Table'}
+            </span>
+            {isSplitContinuation && rowStart !== undefined && onSplitTableIntoTwoParts && (
+              <button
+                type="button"
+                title="Detach this continuation part into a completely separate table block"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSplitTableIntoTwoParts(block.id, rowStart);
+                }}
+                style={{
+                  border: '1px solid rgba(255,255,255,0.45)',
+                  background: 'rgba(15,23,42,0.45)',
+                  color: '#ffffff',
+                  borderRadius: 999,
+                  fontSize: 9.5,
+                  padding: '0 5px',
+                  cursor: 'pointer',
+                }}
+              >
+                ✂ Separate Table
+              </button>
+            )}
           </div>
         )}
 
         <table
           ref={tableRef}
-          className={`report-table ${block.showGridLines ? 'grid-lines' : ''}`}
+          className={`report-table ${isUniformEnforced || block.showGridLines ? 'grid-lines' : ''}`}
           style={{ width: '100%' }}
         >
         <colgroup>
           {Array.from({ length: colCount }, (_, c) => (
-            <col key={c} style={{ width: `${block.colWidths[c] ?? 100 / Math.max(1, colCount)}%` }} />
+            <col
+              key={c}
+              style={{
+                width: isUniformEnforced
+                  ? `${100 / Math.max(1, colCount)}%`
+                  : `${block.colWidths[c] ?? 100 / Math.max(1, colCount)}%`,
+              }}
+            />
           ))}
         </colgroup>
         <tbody>
           {visibleRowIndices.map((rIdx) => {
             const row = block.rows[rIdx];
-            const isHeader = block.hasHeaderRow && rIdx === 0;
-            const isEvenStriped = !isHeader && block.striped && rIdx % 2 === 0;
+            const isHeader = (isUniformEnforced || block.hasHeaderRow) && rIdx === 0;
+            const isEvenStriped = !isHeader && (isUniformEnforced || block.striped) && rIdx % 2 === 0;
             const customRowHeight = block.rowHeights?.[rIdx] ?? null;
 
             return (
@@ -734,16 +830,25 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                       : validationState === 'fail'
                       ? '#fee2e2'
                       : null;
-                  const cellBg = validationBg || cell.bgColor || modeBg || defaultBg;
+                  const cellBg =
+                    validationBg ||
+                    (isUniformEnforced ? modeBg || defaultBg : cell.bgColor || modeBg || defaultBg);
                   const cellColor =
                     validationState === 'pass'
                       ? '#15803d'
                       : validationState === 'fail'
                       ? '#b91c1c'
+                      : isUniformEnforced
+                      ? isHeader
+                        ? defaults.tableHeaderColor
+                        : defaults.textColor
                       : cell.color || (isHeader ? defaults.tableHeaderColor : defaults.textColor);
-                  const cellFontSize =
-                    cell.fontSize ??
-                    (isHeader ? defaults.tableHeaderFontSize : defaults.tableBodyFontSize);
+                  const cellFontSize = isUniformEnforced
+                    ? isHeader
+                      ? defaults.tableHeaderFontSize
+                      : defaults.tableBodyFontSize
+                    : cell.fontSize ??
+                      (isHeader ? defaults.tableHeaderFontSize : defaults.tableBodyFontSize);
                   const wrapEnabled = cell.wrapText !== false;
                   const spanCols = Math.max(1, cell.colSpan ?? 1);
                   const spanRows = Math.max(1, cell.rowSpan ?? 1);

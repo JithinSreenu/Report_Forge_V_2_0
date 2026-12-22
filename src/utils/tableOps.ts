@@ -646,3 +646,49 @@ export function moveTableColumn(
     nextCol: target,
   };
 }
+
+/**
+ * Splits a multi-row TableBlock at an explicit row boundary into two independent TableBlocks
+ * so both halves can be styled and moved completely independently across pages.
+ */
+export function splitTableBlockIntoTwo(
+  table: TableBlock,
+  splitAtRowIndex: number
+): [TableBlock, TableBlock] | null {
+  const minDataRow = table.hasHeaderRow ? 2 : 1;
+  if (splitAtRowIndex < minDataRow || splitAtRowIndex >= table.rows.length) {
+    return null;
+  }
+
+  const cloneCellWithFreshId = (c: TableCell): TableCell => ({
+    ...c,
+    id: nextId('cell'),
+    mergedInto: undefined,
+    rowSpan: c.rowSpan && c.rowSpan > 1 ? 1 : c.rowSpan,
+  });
+
+  const topRows = table.rows.slice(0, splitAtRowIndex);
+  const tailBodyRows = table.rows.slice(splitAtRowIndex).map((r) => r.map(cloneCellWithFreshId));
+  const bottomRows = table.hasHeaderRow
+    ? [table.rows[0].map(cloneCellWithFreshId), ...tailBodyRows]
+    : tailBodyRows;
+
+  const part1: TableBlock = {
+    ...table,
+    splitPartOffsets: undefined,
+    rows: topRows,
+  };
+
+  const part2: TableBlock = {
+    ...table,
+    id: nextId('tbl'),
+    caption: table.caption ? `${table.caption} (Cont.)` : '',
+    splitPartOffsets: undefined,
+    freePosition: Boolean(table.splitPartOffsets?.[splitAtRowIndex]),
+    offsetX: table.splitPartOffsets?.[splitAtRowIndex]?.x ?? 0,
+    offsetY: table.splitPartOffsets?.[splitAtRowIndex]?.y ?? 0,
+    rows: bottomRows,
+  };
+
+  return [part1, part2];
+}

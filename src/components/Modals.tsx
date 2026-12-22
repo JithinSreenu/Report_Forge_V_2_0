@@ -5,7 +5,11 @@ import type { ReportDocument, WatermarkConfig } from '../types/document';
 import { FORMULA_CATALOG } from '../utils/formulaCatalog';
 import {
   createBlankStandardReport,
+  createFinancialAuditTemplate,
   createInspectionTemplate,
+  createLabSopTemplate,
+  createProjectMilestoneTemplate,
+  createPureBlankPageDocument,
   createStandardReportDocument,
 } from '../data/defaultReport';
 
@@ -112,8 +116,13 @@ export const TemplatesModal: React.FC<{
 }> = ({ onSelect, onClose }) => {
   const templates = [
     {
+      name: 'Blank Page Document',
+      desc: 'Pure empty single page ready for typing, inserting blocks, tables, or importing files — zero pre-filled text or Index until finalized.',
+      create: createPureBlankPageDocument,
+    },
+    {
       name: 'Standard Formal Report',
-      desc: 'Cover Page + Automatic Index + Financial Table with live Excel formulas + Compliance Matrix with ✓/✗ marks + Signature Block. Page numbering starts on Page 2.',
+      desc: 'Cover Page + Executive Sections + Financial Table with live Excel formulas + Compliance Matrix + Signature Block. Click "Complete & Index" when done to insert the Index.',
       create: createStandardReportDocument,
     },
     {
@@ -122,8 +131,23 @@ export const TemplatesModal: React.FC<{
       create: createInspectionTemplate,
     },
     {
-      name: 'Blank Standard Report',
-      desc: 'Clean standard A4 report setup (Calibri 11pt, 1" margins, Automatic Index, Page 1 of N numbering) ready for writing from scratch.',
+      name: 'Project Progress & Milestone Report',
+      desc: 'Executive PMO cover, deliverable milestone progress checklist, % completion tracker, and schedule risk callout.',
+      create: createProjectMilestoneTemplate,
+    },
+    {
+      name: 'Lab Verification / SOP Test Protocol',
+      desc: 'Engineering lab protocol with numberless title, spec tolerance validation table, pass/fail checkboxes, and Test Engineer/Witness sign-off.',
+      create: createLabSopTemplate,
+    },
+    {
+      name: 'Financial Budget & Variance Audit',
+      desc: 'Cover page + Planned vs Actual expenditure table with =SUM and currency variance formulas.',
+      create: createFinancialAuditTemplate,
+    },
+    {
+      name: 'Blank Standard Report (Starter)',
+      desc: 'Clean standard A4 report setup (Calibri 11pt, 1" margins, Page 1 of N numbering) with a starter heading ready for writing.',
       create: createBlankStandardReport,
     },
   ];
@@ -523,10 +547,10 @@ export const AboutModal: React.FC<{ onClose: () => void }> = ({ onClose }) => (
       </div>
       <div className="modal-body" style={{ fontSize: 13, lineHeight: 1.5, color: '#334155' }}>
         <p style={{ margin: 0 }}>
-          <strong>ReportForge Studio v2.0</strong> — Standard paginated report builder with live Automatic Index, Page &amp; Header/Footer Numbering Ranges, Excel formulas, Merge/Split cells, Draggable/Resizable Text Boxes &amp; Figures, Drawable Signatures, Classified Template Library, and <strong>100% Offline Intelligent OCR &amp; Live Snipping</strong>.
+          <strong>ReportForge Studio v2.0</strong> — Standard paginated report builder with on-demand Index Finalizer, Mixed Portrait/Landscape page orientations, Optional Uniform Table Locks, Excel formulas, Merge/Split cells, Draggable Text Boxes &amp; Figures, Drawable Signatures, Classified Template Library, and <strong>100% Offline Vision OCR &amp; PDF Extraction</strong>.
         </p>
         <p style={{ margin: 0 }}>
-          <strong>Native File Extension:</strong> <code>.rfg</code> (ReportForge Document) preserves 100% of blocks, formulas, checkboxes, watermarks, and page settings.
+          <strong>Native File Extension:</strong> <code>.rfg</code> (ReportForge Document) preserves 100% of blocks, formulas, checkboxes, watermarks, mixed page orientations, and page settings.
         </p>
         <p style={{ margin: 0 }}>
           <strong>Export Formats:</strong> PDF (1:1 Print), Microsoft Word (<code>.doc</code>), Microsoft Excel (<code>.xls</code>), CSV (<code>.csv</code>), Standalone HTML (<code>.html</code>), and Markdown (<code>.md</code>).
@@ -535,6 +559,143 @@ export const AboutModal: React.FC<{ onClose: () => void }> = ({ onClose }) => (
       <div className="modal-footer">
         <button type="button" className="top-btn primary" onClick={onClose}>
           OK
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
+export const CompleteIndexModal: React.FC<{
+  totalPages: number;
+  hasExistingToc: boolean;
+  defaultAfterPage: number;
+  indexedHeadingCount: number;
+  warnings: string[];
+  onConfirm: (opts: {
+    afterPage: number;
+    autoUpdate: boolean;
+    excludePageNumber: boolean;
+    title: string;
+  }) => void;
+  onClose: () => void;
+}> = ({ totalPages, hasExistingToc, defaultAfterPage, indexedHeadingCount, warnings, onConfirm, onClose }) => {
+  const [afterPage, setAfterPage] = useState<number>(Math.max(0, Math.min(totalPages, defaultAfterPage)));
+  const [autoUpdate, setAutoUpdate] = useState<boolean>(true);
+  const [excludePageNumber, setExcludePageNumber] = useState<boolean>(true);
+  const [title, setTitle] = useState<string>('Table of Contents (Index)');
+
+  return (
+    <div className="modal-backdrop no-print" onClick={onClose}>
+      <div className="modal-card" style={{ width: 520 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <span>Complete Document &amp; Insert Index Page</span>
+          <button type="button" className="tool-btn" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+        <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 13 }}>
+          <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', padding: 10, borderRadius: 6, color: '#1e3a8a' }}>
+            <strong>{indexedHeadingCount}</strong> heading(s) marked for Index across <strong>{totalPages}</strong> page(s).
+            {hasExistingToc ? ' Existing Index block will be moved/updated cleanly.' : ' Index page will be inserted cleanly with dedicated page breaks.'}
+          </div>
+
+          {warnings.length > 0 && (
+            <div style={{ background: '#fffbeb', border: '1px solid #fcd34d', padding: 10, borderRadius: 6, color: '#92400e', fontSize: 12 }}>
+              <strong>Pre-flight notes:</strong>
+              <ul style={{ margin: '4px 0 0 16px', padding: 0 }}>
+                {warnings.slice(0, 4).map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Index Page Title</label>
+            <input
+              type="text"
+              className="tool-input"
+              style={{ width: '100%', height: 32 }}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+              Insert Index Page After Page # (0 = First Page / Before Page 1)
+            </label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="number"
+                min={0}
+                max={totalPages}
+                className="tool-input"
+                style={{ width: 90, height: 32 }}
+                value={afterPage}
+                onChange={(e) => setAfterPage(Math.max(0, Math.min(totalPages, Number(e.target.value) || 0)))}
+              />
+              <span style={{ fontSize: 12, color: '#475569' }}>
+                {afterPage === 0
+                  ? 'Will place Index at the very beginning (Physical Page 1).'
+                  : `Will place Index right after Physical Page ${afterPage} (as Physical Page ${afterPage + 1}).`}
+              </span>
+            </div>
+          </div>
+
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={autoUpdate} onChange={(e) => setAutoUpdate(e.target.checked)} />
+            Auto-Update Index from headings (uncheck for Manual right-click control)
+          </label>
+
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={excludePageNumber} onChange={(e) => setExcludePageNumber(e.target.checked)} />
+            Hide page number on Index page (standard formal layout)
+          </label>
+        </div>
+        <div className="modal-footer">
+          <button type="button" className="tool-btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="top-btn primary"
+            onClick={() => onConfirm({ afterPage, autoUpdate, excludePageNumber, title: title.trim() || 'Table of Contents (Index)' })}
+          >
+            {hasExistingToc ? 'Update & Finalize Index' : 'Complete & Insert Index Page'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const UnsavedChangesModal: React.FC<{
+  actionLabel: string;
+  onSaveAndProceed: () => void;
+  onDiscardAndProceed: () => void;
+  onCancel: () => void;
+}> = ({ actionLabel, onSaveAndProceed, onDiscardAndProceed, onCancel }) => (
+  <div className="modal-backdrop no-print" onClick={onCancel}>
+    <div className="modal-card" style={{ width: 440 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-header">
+        <span>Unsaved Changes Detected</span>
+        <button type="button" className="tool-btn" onClick={onCancel}>
+          <X size={16} />
+        </button>
+      </div>
+      <div className="modal-body" style={{ fontSize: 13, lineHeight: 1.5, color: '#334155' }}>
+        You have unsaved edits in your current report. Before continuing to <strong>{actionLabel}</strong>, please save your <code>.rfg</code> report or explicitly discard changes.
+      </div>
+      <div className="modal-footer" style={{ gap: 8 }}>
+        <button type="button" className="tool-btn" onClick={onCancel}>
+          Cancel
+        </button>
+        <button type="button" className="tool-btn danger" onClick={onDiscardAndProceed}>
+          Discard Changes
+        </button>
+        <button type="button" className="top-btn primary" onClick={onSaveAndProceed}>
+          Save .RFG &amp; Continue
         </button>
       </div>
     </div>

@@ -3,9 +3,11 @@ import {
   ArrowDown,
   ArrowUp,
   BookMarked,
+  CheckCircle2,
   ClipboardPaste,
   Copy,
   Download,
+  Eye,
   FileCode2,
   FolderOpen,
   GripVertical,
@@ -31,12 +33,15 @@ import { BlockRenderer } from './components/BlockRenderer';
 import { DocumentImportModal } from './components/DocumentImportModal';
 import { FormulaBar } from './components/FormulaBar';
 import { MenuBar, type TopMenuDefinition } from './components/MenuBar';
+import { PrintPreviewModal, type PrintExecutionOptions } from './components/PrintPreviewModal';
 import {
   AboutModal,
+  CompleteIndexModal,
   FindReplaceModal,
   FormulaHelpModal,
   ShortcutsModal,
   TemplatesModal,
+  UnsavedChangesModal,
   WatermarkModal,
 } from './components/Modals';
 import { RibbonToolbar, type RibbonTab } from './components/RibbonToolbar';
@@ -71,9 +76,11 @@ import {
   detectFreeMoveCollisions,
   getPageDimensionsMm,
   getPageGeometryPx,
+  getPageGeometryPxForPage,
   getTocEntriesForBlock,
   getTocPhysicalPages,
   paginateBlocks,
+  reorderPagesInBlocks,
   shouldRenderHeaderFooterBand,
   stripHtmlToText,
   type BlockMeasurements,
@@ -93,6 +100,7 @@ import {
   mergeTableCells,
   nextId,
   normalizeCellRange,
+  splitTableBlockIntoTwo,
   splitTableCell,
   type CellRangeSelection,
 } from './utils/tableOps';
@@ -161,6 +169,17 @@ export function App() {
   const [showDocImport, setShowDocImport] = useState(false);
   const [externalImportFile, setExternalImportFile] = useState<File | null>(null);
   const [showBatchGenerator, setShowBatchGenerator] = useState(false);
+  const [showCompleteIndex, setShowCompleteIndex] = useState(false);
+  const [showPrintPreview, setShowPrintPreview] = useState(false);
+  const [activePrintOpts, setActivePrintOpts] = useState<PrintExecutionOptions | null>(null);
+  const [activePhysicalPage, setActivePhysicalPage] = useState<number>(1);
+  const [draggingPageNum, setDraggingPageNum] = useState<number | null>(null);
+  const [dragOverPageNum, setDragOverPageNum] = useState<number | null>(null);
+  const [cleanUpdatedAt, setCleanUpdatedAt] = useState<string>(() => history.present.updatedAt);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<{
+    label: string;
+    run: () => void;
+  } | null>(null);
   const [highlightFixedVar, setHighlightFixedVar] = useState(false);
   const [blockContextMenu, setBlockContextMenu] = useState<{ x: number; y: number; blockId: string } | null>(null);
   const [copiedFormat, setCopiedFormat] = useState<{
@@ -200,6 +219,85 @@ export function App() {
     });
   }, []);
 
+  const hasUnsavedChanges = past.length > 0 && doc.updatedAt !== cleanUpdatedAt;
+
+  const replaceDocClean = useCallback((nextDoc: ReportDocument) => {
+    const stamped: ReportDocument = {
+      ...nextDoc,
+      updatedAt: nextDoc.updatedAt || new Date().toISOString(),
+    };
+    setHistory({ past: [], present: stamped, future: [] });
+    setCleanUpdatedAt(stamped.updatedAt);
+    setActiveBlockId(null);
+    setActiveCell(null);
+    setSelectedRange(null);
+    setSaveBadge('Ready');
+  }, []);
+
+  const handleSaveRfg = useCallback(async (): Promise<boolean> => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(doc));
+    } catch {
+      // Ignore storage restrictions on file://
+    }
+    if (window.rfgDesktop?.saveFileDialog) {
+      const slug =
+        (doc.title || 'report')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'report';
+      const payload = JSON.stringify(
+        {
+          format: 'ReportForge',
+          version: '2.0',
+          savedAt: new Date().toISOString(),
+          document: doc,
+        },
+        null,
+        2
+      );
+      const res = await window.rfgDesktop.saveFileDialog(`${slug}.rfg`, payload);
+      if (!res) return false;
+    } else {
+      exportNativeRfg(doc);
+    }
+    setCleanUpdatedAt(doc.updatedAt);
+    setSaveBadge('Saved .rfg');
+    return true;
+  }, [doc]);
+
+  const guardUnsavedChanges = useCallback(
+    (label: string, run: () => void) => {
+      if (!hasUnsavedChanges) {
+        run();
+        return;
+      }
+      setPendingDiscardAction({ label, run });
+    },
+    [hasUnsavedChanges]
+  );
+
+  // Sync unsaved state with Electron close guard & Browser beforeunload guard
+  useEffect(() => {
+    window.rfgDesktop?.setDirtyState?.(hasUnsavedChanges);
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    window.rfgDesktop?.onSaveBeforeClose?.(async () => {
+      const ok = await handleSaveRfg();
+      if (ok) {
+        window.rfgDesktop?.confirmCloseNow?.();
+      }
+    });
+  }, [handleSaveRfg]);
+
   const handleUndo = useCallback(() => {
     setHistory((h) => {
       if (h.past.length === 0) return h;
@@ -237,9 +335,7 @@ export function App() {
             const candidate =
               'document' in parsed && parsed.document ? parsed.document : (parsed as ReportDocument);
             if (candidate && Array.isArray(candidate.blocks)) {
-              commitDoc(() => candidate);
-              setActiveBlockId(null);
-              setActiveCell(null);
+              replaceDocClean(candidate);
             } else {
               window.alert('Invalid .rfg or .rgen.json report file.');
             }
@@ -253,7 +349,7 @@ export function App() {
       setExternalImportFile(file);
       setShowDocImport(true);
     },
-    [commitDoc]
+    [replaceDocClean]
   );
 
   // Electron OS Open With hooks (.rfg and external PDF/Word/Excel/Image files)
@@ -324,10 +420,6 @@ export function App() {
   }, [doc]);
 
   const geometry = useMemo(() => getPageGeometryPx(doc.pageSetup), [doc.pageSetup]);
-  const pageDimsMm = useMemo(
-    () => getPageDimensionsMm(doc.pageSetup.size, doc.pageSetup.orientation, doc.pageSetup.customSizeMm),
-    [doc.pageSetup.customSizeMm, doc.pageSetup.orientation, doc.pageSetup.size]
-  );
 
   // Measure blocks cleanly (including Table rows & multi-page TOC Index rows)
   const measureAllBlocks = useCallback(() => {
@@ -373,18 +465,38 @@ export function App() {
     setMeasurements((prev) => {
       const prevKeys = Object.keys(prev.heights);
       const nextKeys = Object.keys(heights);
-      if (
-        prevKeys.length === nextKeys.length &&
-        nextKeys.every(
-          (k) =>
-            prev.heights[k] === heights[k] &&
-            JSON.stringify(prev.tables[k]) === JSON.stringify(tables[k]) &&
-            JSON.stringify(prev.tocs?.[k]) === JSON.stringify(tocs[k])
-        )
-      ) {
-        return prev;
+      if (prevKeys.length !== nextKeys.length) return { heights, tables, tocs };
+      for (let i = 0; i < nextKeys.length; i++) {
+        const k = nextKeys[i];
+        if (prev.heights[k] !== heights[k]) return { heights, tables, tocs };
+        const pt = prev.tables[k];
+        const nt = tables[k];
+        if (Boolean(pt) !== Boolean(nt)) return { heights, tables, tocs };
+        if (pt && nt) {
+          if (
+            pt.captionHeight !== nt.captionHeight ||
+            pt.headerHeight !== nt.headerHeight ||
+            pt.rowHeights.length !== nt.rowHeights.length
+          ) {
+            return { heights, tables, tocs };
+          }
+          for (let r = 0; r < nt.rowHeights.length; r++) {
+            if (pt.rowHeights[r] !== nt.rowHeights[r]) return { heights, tables, tocs };
+          }
+        }
+        const ptoc = prev.tocs?.[k];
+        const ntoc = tocs[k];
+        if (Boolean(ptoc) !== Boolean(ntoc)) return { heights, tables, tocs };
+        if (ptoc && ntoc) {
+          if (ptoc.titleHeight !== ntoc.titleHeight || ptoc.rowHeights.length !== ntoc.rowHeights.length) {
+            return { heights, tables, tocs };
+          }
+          for (let r = 0; r < ntoc.rowHeights.length; r++) {
+            if (ptoc.rowHeights[r] !== ntoc.rowHeights[r]) return { heights, tables, tocs };
+          }
+        }
       }
-      return { heights, tables, tocs };
+      return prev;
     });
   }, []);
 
@@ -403,9 +515,20 @@ export function App() {
   }, [measureAllBlocks]);
 
   const pages = useMemo(
-    () => paginateBlocks(doc.blocks, measurements, geometry.contentHeightPx),
-    [doc.blocks, geometry.contentHeightPx, measurements]
+    () =>
+      paginateBlocks(doc.blocks, measurements, (pg) =>
+        getPageGeometryPxForPage(doc.pageSetup, pg).contentHeightPx
+      ),
+    [doc.blocks, doc.pageSetup, measurements]
   );
+
+  const effectiveActivePage = useMemo(() => {
+    if (activeBlockId) {
+      const pg = pages.find((p) => p.slices.some((s) => s.blockId === activeBlockId));
+      if (pg) return pg.physicalPage;
+    }
+    return Math.max(1, Math.min(activePhysicalPage, pages.length));
+  }, [activeBlockId, activePhysicalPage, pages]);
 
   const tocPhysicalPages = useMemo(
     () => getTocPhysicalPages(pages, doc.blocks),
@@ -882,18 +1005,16 @@ export function App() {
       // Save / Print / Find
       if (key === 's') {
         e.preventDefault();
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(doc));
-        } catch {
-          // Ignore storage restrictions on file://
-        }
-        exportNativeRfg(doc);
-        setSaveBadge('Saved .rfg');
+        void handleSaveRfg();
         return;
       }
       if (key === 'p') {
         e.preventDefault();
-        window.print();
+        if (e.shiftKey) {
+          setShowPrintPreview(true);
+        } else {
+          window.print();
+        }
         return;
       }
       if (key === 'f' || key === 'h') {
@@ -1153,6 +1274,7 @@ export function App() {
     deleteBlock,
     doc,
     handleRedo,
+    handleSaveRfg,
     handleUndo,
     insertBlockAfterActive,
     pasteBlockRelative,
@@ -1263,6 +1385,156 @@ export function App() {
     [commitDoc, doc.blocks, tocEntries, updateBlock]
   );
 
+  const finalizeDocumentWithIndex = useCallback(
+    (opts: { afterPage: number; autoUpdate: boolean; excludePageNumber: boolean; title: string }) => {
+      const tocBlkId = nextId('toc');
+      commitDoc((prev) => {
+        const cleanBlocks: DocBlock[] = prev.blocks
+          .filter((b) => b.type !== 'toc')
+          .filter((b, idx, arr) => !(b.type === 'pagebreak' && idx > 0 && arr[idx - 1].type === 'pagebreak'));
+
+        const newToc: TocBlock = {
+          id: tocBlkId,
+          type: 'toc',
+          title: opts.title || 'Table of Contents (Index)',
+          maxLevel: 3,
+          showPageNumbers: true,
+          dotLeader: true,
+          autoUpdate: opts.autoUpdate,
+          locked: false,
+        };
+
+        let nextBlocks: DocBlock[] = [...cleanBlocks];
+        if (opts.afterPage <= 0) {
+          const suffixPb: DocBlock[] =
+            nextBlocks[0]?.type !== 'pagebreak' ? [{ id: nextId('pb'), type: 'pagebreak' }] : [];
+          nextBlocks = [newToc, ...suffixPb, ...nextBlocks];
+        } else {
+          const prePages = paginateBlocks(cleanBlocks, measurements, (pg) =>
+            getPageGeometryPxForPage(prev.pageSetup, pg).contentHeightPx
+          );
+          const clampedPage = Math.min(opts.afterPage, prePages.length);
+          const targetPage = prePages.find((p) => p.physicalPage === clampedPage);
+          const lastSliceId = targetPage?.slices[targetPage.slices.length - 1]?.blockId;
+          const anchorIdx = lastSliceId ? nextBlocks.findIndex((b) => b.id === lastSliceId) : -1;
+          const insertIdx = anchorIdx >= 0 ? anchorIdx + 1 : nextBlocks.length;
+          const prefixPb: DocBlock[] =
+            insertIdx > 0 && nextBlocks[insertIdx - 1]?.type !== 'pagebreak'
+              ? [{ id: nextId('pb'), type: 'pagebreak' }]
+              : [];
+          const suffixPb: DocBlock[] =
+            insertIdx < nextBlocks.length && nextBlocks[insertIdx]?.type !== 'pagebreak'
+              ? [{ id: nextId('pb'), type: 'pagebreak' }]
+              : [];
+          nextBlocks.splice(insertIdx, 0, ...prefixPb, newToc, ...suffixPb);
+        }
+
+        // Collapse duplicate adjacent pagebreaks cleanly
+        nextBlocks = nextBlocks.filter(
+          (b, idx, arr) => !(b.type === 'pagebreak' && idx > 0 && arr[idx - 1].type === 'pagebreak')
+        );
+
+        return {
+          ...prev,
+          indexAfterPage: opts.afterPage,
+          pageSetup: {
+            ...prev.pageSetup,
+            pageNumbers: {
+              ...prev.pageSetup.pageNumbers,
+              excludeIndexPages: opts.excludePageNumber,
+            },
+          },
+          blocks: nextBlocks,
+        };
+      });
+      setActiveBlockId(tocBlkId);
+    },
+    [commitDoc, measurements]
+  );
+
+  const handleSplitTableIntoTwoParts = useCallback(
+    (tableId: string, splitAtRowIndex: number) => {
+      let secondId: string | null = null;
+      commitDoc((prev) => {
+        const idx = prev.blocks.findIndex((b) => b.id === tableId && b.type === 'table');
+        if (idx < 0) return prev;
+        const tbl = prev.blocks[idx] as TableBlock;
+        const parts = splitTableBlockIntoTwo(tbl, splitAtRowIndex);
+        if (!parts) return prev;
+        const [part1, part2] = parts;
+        secondId = part2.id;
+        const copy = [...prev.blocks];
+        copy.splice(idx, 1, part1, { id: nextId('pb'), type: 'pagebreak' }, part2);
+        return { ...prev, blocks: copy };
+      });
+      if (secondId) setActiveBlockId(secondId);
+    },
+    [commitDoc]
+  );
+
+  const handleFlipSinglePageOrientation = useCallback(
+    (physicalPage: number) => {
+      commitDoc((prev) => {
+        const curOverrides = { ...(prev.pageSetup.pageOrientationOverrides ?? {}) };
+        const current = curOverrides[physicalPage] ?? prev.pageSetup.orientation;
+        const flipped = current === 'portrait' ? 'landscape' : 'portrait';
+        if (flipped === prev.pageSetup.orientation) {
+          delete curOverrides[physicalPage];
+        } else {
+          curOverrides[physicalPage] = flipped;
+        }
+        return {
+          ...prev,
+          pageSetup: {
+            ...prev.pageSetup,
+            pageOrientationOverrides: curOverrides,
+          },
+        };
+      });
+    },
+    [commitDoc]
+  );
+
+  const handleReorderPages = useCallback(
+    (sourcePage: number, targetPage: number) => {
+      if (sourcePage === targetPage) return;
+      commitDoc((prev) => ({
+        ...prev,
+        blocks: reorderPagesInBlocks(prev.blocks, pages, sourcePage, targetPage, () => nextId('pb')),
+      }));
+    },
+    [commitDoc, pages]
+  );
+
+  const executePrintWithOptions = useCallback(
+    async (opts: PrintExecutionOptions, directPdf?: boolean) => {
+      setActivePrintOpts(opts);
+      // Allow React to apply print filter classes before invoking Chromium/Electron print
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      const cleanup = () => {
+        setActivePrintOpts(null);
+        window.removeEventListener('afterprint', cleanup);
+      };
+      if (directPdf && window.rfgDesktop?.savePdfDirect) {
+        const slug =
+          (doc.title || 'report')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '') || 'report';
+        try {
+          await window.rfgDesktop.savePdfDirect(`${slug}.pdf`);
+        } finally {
+          cleanup();
+        }
+        return;
+      }
+      window.addEventListener('afterprint', cleanup);
+      window.print();
+      window.setTimeout(cleanup, 1200);
+    },
+    [doc.title]
+  );
+
   const captureFormatFromActive = useCallback(() => {
     if (copiedFormat) {
       setCopiedFormat(null);
@@ -1347,11 +1619,10 @@ export function App() {
       items: [
         {
           label: 'New Standard Report',
-          onClick: () => {
-            commitDoc(() => createStandardReportDocument());
-            setActiveBlockId(null);
-            setActiveCell(null);
-          },
+          onClick: () =>
+            guardUnsavedChanges('create a New Standard Report', () => {
+              replaceDocClean(createStandardReportDocument());
+            }),
         },
         {
           label: 'New from Templates...',
@@ -1388,8 +1659,7 @@ export function App() {
           label: 'Save ReportForge (.rfg)',
           shortcut: 'Ctrl+S',
           onClick: () => {
-            exportNativeRfg(doc);
-            setSaveBadge('Saved .rfg');
+            void handleSaveRfg();
           },
         },
         {
@@ -1418,6 +1688,11 @@ export function App() {
         {
           label: 'Watermark Settings...',
           onClick: () => setShowWatermarkModal(true),
+        },
+        {
+          label: 'Print Preview...',
+          shortcut: 'Ctrl+Shift+P',
+          onClick: () => setShowPrintPreview(true),
         },
         {
           label: 'Print / Save PDF',
@@ -1474,6 +1749,10 @@ export function App() {
           label: 'Insert Page Break',
           shortcut: 'Ctrl+Enter',
           onClick: () => insertBlockAfterActive({ id: nextId('pb'), type: 'pagebreak' }),
+        },
+        {
+          label: 'Complete & Insert Index Page...',
+          onClick: () => setShowCompleteIndex(true),
         },
         {
           label: 'Insert Blank Page',
@@ -1911,10 +2190,29 @@ export function App() {
       : '';
 
   return (
-    <div className={`app-shell ${darkMode ? 'theme-dark' : ''}`}>
-      {/* Dynamic Print @page CSS matching exact selected page size & orientation */}
+    <div
+      className={[
+        'app-shell',
+        darkMode ? 'theme-dark' : '',
+        activePrintOpts?.hideWatermark ? 'print-hide-wm' : '',
+        activePrintOpts?.hideHeaderFooter ? 'print-hide-hf' : '',
+        activePrintOpts?.hidePageNumbers ? 'print-hide-pn' : '',
+        activePrintOpts?.grayscale ? 'print-grayscale' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      {/* Dynamic Print @page CSS matching mixed Portrait & Landscape page sizes & orientations */}
       <style>
-        {`@media print { @page { size: ${pageDimsMm.widthMm}mm ${pageDimsMm.heightMm}mm; margin: 0; } }`}
+        {(() => {
+          const port = getPageDimensionsMm(doc.pageSetup.size, 'portrait', doc.pageSetup.customSizeMm);
+          const land = getPageDimensionsMm(doc.pageSetup.size, 'landscape', doc.pageSetup.customSizeMm);
+          return `@media print {
+            @page { margin: 0; }
+            @page rfg_portrait { size: ${port.widthMm}mm ${port.heightMm}mm; margin: 0; }
+            @page rfg_landscape { size: ${land.widthMm}mm ${land.heightMm}mm; margin: 0; }
+          }`;
+        })()}
       </style>
 
       {/* Top Application Bar */}
@@ -1931,7 +2229,7 @@ export function App() {
             onChange={(e) => commitDoc((prev) => ({ ...prev, title: e.target.value }))}
             title="Report Title"
           />
-          <span className="save-pill">{saveBadge}</span>
+          <span className="save-pill">{hasUnsavedChanges ? 'Unsaved *' : saveBadge}</span>
         </div>
 
         <div className="top-bar-actions">
@@ -1943,6 +2241,15 @@ export function App() {
           </button>
           <button type="button" className="top-btn" onClick={() => setShowTemplates(true)} title="Standard Report Starters">
             <LayoutTemplate size={14} /> Templates
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            style={{ background: '#ecfdf5', color: '#065f46', borderColor: '#6ee7b7', fontWeight: 700 }}
+            onClick={() => setShowCompleteIndex(true)}
+            title="Finalize report & insert Index Page at chosen page position"
+          >
+            <CheckCircle2 size={14} /> Complete &amp; Index
           </button>
           <button
             type="button"
@@ -1973,7 +2280,7 @@ export function App() {
             hidden
             onChange={handleImportJson}
           />
-          <button type="button" className="top-btn" onClick={() => exportNativeRfg(doc)} title="Save Native ReportForge File (.rfg) (Ctrl+S)">
+          <button type="button" className="top-btn" onClick={() => void handleSaveRfg()} title="Save Native ReportForge File (.rfg) (Ctrl+S)">
             <FileCode2 size={14} /> Save .RFG
           </button>
           <button
@@ -1991,6 +2298,14 @@ export function App() {
             title="Export Word-compatible .doc"
           >
             <Download size={14} /> Word
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => setShowPrintPreview(true)}
+            title="Print Preview & Pre-Flight Audit (Ctrl+Shift+P)"
+          >
+            <Eye size={14} /> Preview
           </button>
           <button type="button" className="top-btn primary" onClick={() => window.print()} title="Print / Save PDF (Ctrl+P)">
             <Printer size={14} /> Print / PDF
@@ -2056,6 +2371,8 @@ export function App() {
           onSetSwapPendingCell={setSwapPendingCell}
           formatPainterActive={Boolean(copiedFormat)}
           onToggleFormatPainter={captureFormatFromActive}
+          totalPagesCount={pages.length}
+          activePhysicalPage={effectiveActivePage}
           onInsertFormulaSnippet={(fnPrefix) => {
             if (!activeTable || !activeCell) return;
             const autoRange = detectAutoRange(activeTable.rows, activeCell.row, activeCell.col);
@@ -2161,7 +2478,7 @@ export function App() {
 
             <div className="sidebar-pages-section">
               <div style={{ fontSize: 11, fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>
-                Pages ({pages.length}) · {doc.pageSetup.size}
+                Pages ({pages.length}) · Drag to Reorder
               </div>
               <div className="page-chip-grid">
                 {pages.map((p) => {
@@ -2171,16 +2488,49 @@ export function App() {
                     doc.pageSetup.pageNumbers,
                     tocPhysicalPages
                   );
+                  const pOrient = doc.pageSetup.pageOrientationOverrides?.[p.physicalPage] ?? doc.pageSetup.orientation;
                   return (
                     <button
                       key={p.physicalPage}
                       type="button"
-                      className="page-chip"
-                      onClick={() => jumpToPage(p.physicalPage)}
-                      title={`Physical Page ${p.physicalPage}${num ? ` (${num})` : ' (Unnumbered)'}`}
+                      draggable
+                      className={`page-chip ${dragOverPageNum === p.physicalPage ? 'drag-over' : ''}`}
+                      onClick={() => {
+                        setActivePhysicalPage(p.physicalPage);
+                        jumpToPage(p.physicalPage);
+                      }}
+                      onDragStart={(e) => {
+                        setDraggingPageNum(p.physicalPage);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', String(p.physicalPage));
+                      }}
+                      onDragOver={(e) => {
+                        if (draggingPageNum === null || draggingPageNum === p.physicalPage) return;
+                        e.preventDefault();
+                        setDragOverPageNum(p.physicalPage);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverPageNum === p.physicalPage) setDragOverPageNum(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (draggingPageNum !== null && draggingPageNum !== p.physicalPage) {
+                          handleReorderPages(draggingPageNum, p.physicalPage);
+                        }
+                        setDraggingPageNum(null);
+                        setDragOverPageNum(null);
+                      }}
+                      onDragEnd={() => {
+                        setDraggingPageNum(null);
+                        setDragOverPageNum(null);
+                      }}
+                      title={`Physical Page ${p.physicalPage}${num ? ` (${num})` : ' (Unnumbered)'} · ${pOrient.toUpperCase()} — Drag onto another chip to reorder`}
                     >
                       P{p.physicalPage}
                       {num ? ` · ${num}` : ''}
+                      <span style={{ opacity: 0.7, fontSize: 9.5, marginLeft: 3 }}>
+                        {pOrient === 'landscape' ? 'L' : 'P'}
+                      </span>
                     </button>
                   );
                 })}
@@ -2326,18 +2676,35 @@ export function App() {
                     page.physicalPage >= activeWatermark.startPage &&
                     (activeWatermark.endPage === null || page.physicalPage <= activeWatermark.endPage)));
 
+              const pageOrientation =
+                doc.pageSetup.pageOrientationOverrides?.[page.physicalPage] ?? doc.pageSetup.orientation;
+              const thisPageDimsMm = getPageDimensionsMm(
+                doc.pageSetup.size,
+                pageOrientation,
+                doc.pageSetup.customSizeMm
+              );
+
               return (
                 <section
                   key={page.physicalPage}
                   data-physical-page={page.physicalPage}
-                  className="report-page"
-                  style={{
-                    width: `${pageDimsMm.widthMm}mm`,
-                    height: `${pageDimsMm.heightMm}mm`,
-                    padding: `${doc.pageSetup.margins.top}mm ${doc.pageSetup.margins.right}mm ${doc.pageSetup.margins.bottom}mm ${doc.pageSetup.margins.left}mm`,
-                    fontFamily: doc.defaults.fontFamily,
-                    color: doc.defaults.textColor,
-                  }}
+                  data-page-orientation={pageOrientation}
+                  className={`report-page ${
+                    activePrintOpts?.includedPages && !activePrintOpts.includedPages.has(page.physicalPage)
+                      ? 'print-excluded'
+                      : ''
+                  }`}
+                  style={
+                    {
+                      width: `${thisPageDimsMm.widthMm}mm`,
+                      height: `${thisPageDimsMm.heightMm}mm`,
+                      padding: `${doc.pageSetup.margins.top}mm ${doc.pageSetup.margins.right}mm ${doc.pageSetup.margins.bottom}mm ${doc.pageSetup.margins.left}mm`,
+                      fontFamily: doc.defaults.fontFamily,
+                      color: doc.defaults.textColor,
+                      page: pageOrientation === 'landscape' ? 'rfg_landscape' : 'rfg_portrait',
+                    } as React.CSSProperties
+                  }
+                  onMouseDown={() => setActivePhysicalPage(page.physicalPage)}
                   onDragOver={(e) => {
                     if (draggingBlockId) {
                       e.preventDefault();
@@ -2428,6 +2795,17 @@ export function App() {
                   <div className="report-page-badge no-print">
                     Physical Page {page.physicalPage} of {totalPages}
                     {pageNumLabel ? ` (${pageNumLabel})` : ' (No Page #)'}
+                    <button
+                      type="button"
+                      className="page-orient-pill"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleFlipSinglePageOrientation(page.physicalPage);
+                      }}
+                      title="Flip only this page between Portrait & Landscape"
+                    >
+                      {pageOrientation === 'landscape' ? 'Landscape ⇄' : 'Portrait ⇄'}
+                    </button>
                   </div>
 
                   {/* Header Band (Inline Editable + Page Range + Optional Free-Move Drag, Independent of Page Number) */}
@@ -2885,6 +3263,7 @@ export function App() {
                               onUndo={handleUndo}
                               onRedo={handleRedo}
                               onTransferToPageAtPoint={transferBlockToPageAtPoint}
+                              onSplitTableIntoTwoParts={handleSplitTableIntoTwoParts}
                               onScanImageTableWithOcr={async (imgSrc, blockId) => {
                                 const res = await runOfflineOcrDetailed(imgSrc, {
                                   enhanceContrast: true,
@@ -3125,11 +3504,58 @@ export function App() {
       {showTemplates && (
         <TemplatesModal
           onSelect={(newDoc) => {
-            commitDoc(() => newDoc);
-            setActiveBlockId(null);
-            setActiveCell(null);
+            guardUnsavedChanges('load a new template', () => {
+              replaceDocClean(newDoc);
+            });
           }}
           onClose={() => setShowTemplates(false)}
+        />
+      )}
+      {showPrintPreview && (
+        <PrintPreviewModal
+          doc={doc}
+          pages={pages}
+          pagesContainerRef={pagesContainerRef}
+          freeMoveWarnings={freeMoveWarnings}
+          initialPage={effectiveActivePage}
+          onFlipPageOrientation={handleFlipSinglePageOrientation}
+          onExecutePrint={(opts, directPdf) => void executePrintWithOptions(opts, directPdf)}
+          onExportWord={() => exportWordDocHtml(doc, pagesContainerRef.current)}
+          onExportExcel={() => exportExcelWorkbook(doc)}
+          onClose={() => setShowPrintPreview(false)}
+        />
+      )}
+      {showCompleteIndex && (
+        <CompleteIndexModal
+          totalPages={pages.length}
+          hasExistingToc={doc.blocks.some((b) => b.type === 'toc')}
+          defaultAfterPage={doc.indexAfterPage ?? (doc.blocks[0]?.type === 'cover' ? 1 : 0)}
+          indexedHeadingCount={doc.blocks.filter((b) => b.type === 'heading' && b.includeInIndex !== false).length}
+          warnings={freeMoveWarnings}
+          onConfirm={(opts) => {
+            finalizeDocumentWithIndex(opts);
+            setShowCompleteIndex(false);
+          }}
+          onClose={() => setShowCompleteIndex(false)}
+        />
+      )}
+      {pendingDiscardAction && (
+        <UnsavedChangesModal
+          actionLabel={pendingDiscardAction.label}
+          onSaveAndProceed={async () => {
+            const ok = await handleSaveRfg();
+            if (ok) {
+              const fn = pendingDiscardAction.run;
+              setPendingDiscardAction(null);
+              fn();
+            }
+          }}
+          onDiscardAndProceed={() => {
+            const fn = pendingDiscardAction.run;
+            setPendingDiscardAction(null);
+            fn();
+          }}
+          onCancel={() => setPendingDiscardAction(null)}
         />
       )}
       {showFindReplace && (
@@ -3371,6 +3797,33 @@ export function App() {
                   }}
                 >
                   Text
+                </button>
+              </div>
+            )}
+
+            {ctxBlock.type === 'heading' && (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 3, padding: '2px 4px' }}>
+                <button
+                  type="button"
+                  className={`tool-btn ${ctxBlock.numberless ? 'active' : ''}`}
+                  style={{ fontSize: 11 }}
+                  onClick={() => {
+                    updateBlock({ ...ctxBlock, numberless: !ctxBlock.numberless });
+                    setBlockContextMenu(null);
+                  }}
+                >
+                  {ctxBlock.numberless ? '✓ Numberless' : 'No-# Heading'}
+                </button>
+                <button
+                  type="button"
+                  className={`tool-btn ${ctxBlock.includeInIndex === false ? 'danger' : ''}`}
+                  style={{ fontSize: 11 }}
+                  onClick={() => {
+                    updateBlock({ ...ctxBlock, includeInIndex: ctxBlock.includeInIndex === false ? true : false });
+                    setBlockContextMenu(null);
+                  }}
+                >
+                  {ctxBlock.includeInIndex === false ? '+ Allow Index' : '⊘ Skip Index'}
                 </button>
               </div>
             )}

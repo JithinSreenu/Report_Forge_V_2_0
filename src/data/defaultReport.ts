@@ -16,6 +16,8 @@ export const DEFAULT_REPORT_SETTINGS: ReportDefaults = {
   tableHeaderColor: '#ffffff',
   tableHeaderFontSize: 10.5,
   tableBodyFontSize: 10,
+  enforceUniformTables: false,
+  uniformTableFormatLocked: false,
 };
 
 export const DEFAULT_PAGE_SETUP: PageSetup = {
@@ -83,6 +85,7 @@ export function createStandardReportDocument(): ReportDocument {
     id: nextId('doc'),
     title: 'Annual Operations & Quality Assessment Report',
     updatedAt: new Date().toISOString(),
+    indexAfterPage: 1,
     defaults: { ...DEFAULT_REPORT_SETTINGS },
     pageSetup: structuredClone(DEFAULT_PAGE_SETUP),
     blocks: [
@@ -102,18 +105,6 @@ export function createStandardReportDocument(): ReportDocument {
       {
         id: nextId('pb'),
         type: 'pagebreak',
-      },
-      {
-        id: nextId('toc'),
-        type: 'toc',
-        title: 'Table of Contents (Automatic Index)',
-        maxLevel: 3,
-        showPageNumbers: true,
-        dotLeader: true,
-      },
-      {
-        id: nextId('div'),
-        type: 'divider',
       },
       {
         id: nextId('h'),
@@ -354,14 +345,6 @@ export function createInspectionTemplate(): ReportDocument {
         indent: 0,
       },
       {
-        id: nextId('toc'),
-        type: 'toc',
-        title: 'Index',
-        maxLevel: 2,
-        showPageNumbers: true,
-        dotLeader: true,
-      },
-      {
         id: nextId('h'),
         type: 'heading',
         level: 1,
@@ -445,6 +428,7 @@ export function createBlankStandardReport(): ReportDocument {
     id: nextId('doc'),
     title: 'Untitled Standard Report',
     updatedAt: new Date().toISOString(),
+    indexAfterPage: 0,
     defaults: { ...DEFAULT_REPORT_SETTINGS },
     pageSetup: {
       ...structuredClone(DEFAULT_PAGE_SETUP),
@@ -462,33 +446,253 @@ export function createBlankStandardReport(): ReportDocument {
       {
         id: nextId('p'),
         type: 'paragraph',
-        html: 'Begin typing your report here. Use the toolbar or MS Office shortcuts (<code>Ctrl+B</code>, <code>Ctrl+I</code>, <code>Ctrl+U</code>, <code>Ctrl+Alt+1/2/3</code>, <code>Ctrl+Enter</code> for page break, <code>Ctrl+P</code> to print/export PDF).',
+        html: 'Begin typing your report here. When finished, click <b>Complete &amp; Index</b> in the top bar to generate and place the Index page at any position.',
         align: 'left',
         listType: 'none',
         indent: 0,
       },
-      {
-        id: nextId('toc'),
-        type: 'toc',
-        title: 'Table of Contents',
-        maxLevel: 3,
-        showPageNumbers: true,
-        dotLeader: true,
-      },
-      {
-        id: nextId('h'),
-        type: 'heading',
-        level: 1,
-        html: 'Introduction',
-        align: 'left',
-      },
+    ],
+  };
+}
+
+export function createPureBlankPageDocument(): ReportDocument {
+  return {
+    id: nextId('doc'),
+    title: 'Blank Document',
+    updatedAt: new Date().toISOString(),
+    indexAfterPage: 0,
+    defaults: { ...DEFAULT_REPORT_SETTINGS },
+    pageSetup: {
+      ...structuredClone(DEFAULT_PAGE_SETUP),
+      pageNumbers: { ...DEFAULT_PAGE_SETUP.pageNumbers, startFromPage: 1, endAtPage: null, format: 'page-of' },
+      headerFooter: { ...DEFAULT_PAGE_SETUP.headerFooter, differentFirstPage: false, headerLeft: '', headerRight: '', footerLeft: '' },
+    },
+    blocks: [
       {
         id: nextId('p'),
         type: 'paragraph',
-        html: 'Add tables, checkboxes, formulas, and sections anywhere using the Insert and Table tabs.',
+        html: '',
         align: 'left',
         listType: 'none',
         indent: 0,
+      },
+    ],
+  };
+}
+
+export function createProjectMilestoneTemplate(): ReportDocument {
+  const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+  return {
+    id: nextId('doc'),
+    title: 'Project Progress & Milestone Executive Report',
+    updatedAt: new Date().toISOString(),
+    indexAfterPage: 1,
+    defaults: { ...DEFAULT_REPORT_SETTINGS },
+    pageSetup: {
+      ...structuredClone(DEFAULT_PAGE_SETUP),
+      pageNumbers: { ...DEFAULT_PAGE_SETUP.pageNumbers, startFromPage: 2, format: 'page-of' },
+    },
+    blocks: [
+      {
+        id: nextId('cover'),
+        type: 'cover',
+        badge: 'PROJECT STATUS REPORT',
+        title: 'Project Delivery & Milestone Review',
+        subtitle: 'Schedule Progress, Deliverable Checkpoints, Risks & Sign-Off',
+        organization: 'Engineering & PMO',
+        author: 'Project Manager',
+        date: today,
+        docId: 'PMO-2026-Q4',
+        version: 'v1.0',
+        accentColor: '#0f766e',
+      },
+      { id: nextId('pb'), type: 'pagebreak' },
+      { id: nextId('h'), type: 'heading', level: 1, html: 'Milestone Tracker', align: 'left' },
+      {
+        id: nextId('tbl'),
+        type: 'table',
+        caption: 'Phase Deliverable Progress Matrix',
+        hasHeaderRow: true,
+        striped: true,
+        showGridLines: true,
+        keepOnSinglePage: true,
+        colWidths: [14, 38, 18, 14, 16],
+        rows: [
+          [
+            createCell({ raw: 'Phase', bold: true }),
+            createCell({ raw: 'Deliverable', bold: true }),
+            createCell({ raw: 'Target Date', bold: true, align: 'center' }),
+            createCell({ raw: 'Status', bold: true, align: 'center' }),
+            createCell({ raw: '% Complete', bold: true, align: 'right' }),
+          ],
+          [
+            createCell({ raw: 'P1' }),
+            createCell({ raw: 'Requirements & Architecture Spec' }),
+            createCell({ raw: 'Week 2', align: 'center' }),
+            createCell({ kind: 'checkbox', checkState: 'checked', align: 'center' }),
+            createCell({ raw: '100%', align: 'right' }),
+          ],
+          [
+            createCell({ raw: 'P2' }),
+            createCell({ raw: 'Core Assembly & Unit Validation' }),
+            createCell({ raw: 'Week 6', align: 'center' }),
+            createCell({ kind: 'checkbox', checkState: 'checked', align: 'center' }),
+            createCell({ raw: '100%', align: 'right' }),
+          ],
+          [
+            createCell({ raw: 'P3' }),
+            createCell({ raw: 'Field Trial & Acceptance Sign-Off' }),
+            createCell({ raw: 'Week 10', align: 'center' }),
+            createCell({ kind: 'checkbox', checkState: 'unchecked', align: 'center' }),
+            createCell({ raw: '65%', align: 'right' }),
+          ],
+        ],
+      },
+      { id: nextId('h'), type: 'heading', level: 1, html: 'Key Risks & Mitigations', align: 'left' },
+      {
+        id: nextId('callout'),
+        type: 'callout',
+        variant: 'warning',
+        title: 'Schedule Watch Item',
+        html: 'Vendor component lead time tracked weekly; backup stock reserved for critical test units.',
+      },
+    ],
+  };
+}
+
+export function createLabSopTemplate(): ReportDocument {
+  const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+  return {
+    id: nextId('doc'),
+    title: 'Laboratory Test Protocol & Verification Report',
+    updatedAt: new Date().toISOString(),
+    indexAfterPage: 0,
+    defaults: { ...DEFAULT_REPORT_SETTINGS },
+    pageSetup: {
+      ...structuredClone(DEFAULT_PAGE_SETUP),
+      pageNumbers: { ...DEFAULT_PAGE_SETUP.pageNumbers, startFromPage: 1, format: 'page-of' },
+      headerFooter: { ...DEFAULT_PAGE_SETUP.headerFooter, headerLeft: 'SOP Test Protocol', differentFirstPage: false },
+    },
+    blocks: [
+      { id: nextId('h'), type: 'heading', level: 1, html: 'SOP Laboratory Verification Protocol', align: 'left', numberless: true },
+      {
+        id: nextId('p'),
+        type: 'paragraph',
+        html: `<b>Protocol ID:</b> SOP-LAB-09 &nbsp;|&nbsp; <b>Test Date:</b> ${today} &nbsp;|&nbsp; <b>Standard:</b> IEC / ISO`,
+        align: 'left',
+        listType: 'none',
+        indent: 0,
+      },
+      { id: nextId('h'), type: 'heading', level: 1, html: 'Apparatus & Environmental Conditions', align: 'left' },
+      {
+        id: nextId('tbl'),
+        type: 'table',
+        caption: 'Calibration & Measurement Summary',
+        hasHeaderRow: true,
+        striped: true,
+        showGridLines: true,
+        keepOnSinglePage: true,
+        colWidths: [28, 20, 18, 18, 16],
+        rows: [
+          [
+            createCell({ raw: 'Parameter', bold: true }),
+            createCell({ raw: 'Spec Range', bold: true, align: 'center' }),
+            createCell({ raw: 'Measured', bold: true, align: 'right' }),
+            createCell({ raw: 'Pass / Fail', bold: true, align: 'center' }),
+            createCell({ raw: 'Remarks', bold: true }),
+          ],
+          [
+            createCell({ raw: 'Input Voltage (V)' }),
+            createCell({ raw: '23.5 – 24.5', align: 'center' }),
+            createCell({ raw: '24.1', align: 'right', validation: { mode: 'range', min: 23.5, max: 24.5 } }),
+            createCell({ kind: 'checkbox', checkState: 'checked', align: 'center' }),
+            createCell({ raw: 'Nominal' }),
+          ],
+          [
+            createCell({ raw: 'Load Current (A)' }),
+            createCell({ raw: '0.5 – 2.0', align: 'center' }),
+            createCell({ raw: '1.42', align: 'right', validation: { mode: 'range', min: 0.5, max: 2.0 } }),
+            createCell({ kind: 'checkbox', checkState: 'checked', align: 'center' }),
+            createCell({ raw: 'Stable' }),
+          ],
+        ],
+      },
+      {
+        id: nextId('sig'),
+        type: 'signature',
+        title: 'Test Engineer & Witness Sign-Off',
+        items: [
+          { id: nextId('s'), label: 'Tested By', name: 'Test Engineer', role: 'Lab Operations', date: today },
+          { id: nextId('s'), label: 'Witnessed By', name: 'QA Inspector', role: 'Quality Assurance', date: today },
+        ],
+      },
+    ],
+  };
+}
+
+export function createFinancialAuditTemplate(): ReportDocument {
+  const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+  return {
+    id: nextId('doc'),
+    title: 'Financial Budget & Variance Audit Report',
+    updatedAt: new Date().toISOString(),
+    indexAfterPage: 1,
+    defaults: { ...DEFAULT_REPORT_SETTINGS },
+    pageSetup: {
+      ...structuredClone(DEFAULT_PAGE_SETUP),
+      pageNumbers: { ...DEFAULT_PAGE_SETUP.pageNumbers, startFromPage: 2, format: 'page-of' },
+    },
+    blocks: [
+      {
+        id: nextId('cover'),
+        type: 'cover',
+        badge: 'FINANCIAL AUDIT REPORT',
+        title: 'Annual Department Budget & Variance Audit',
+        subtitle: 'Planned vs. Actual Expenditure, Variance Ratios & Executive Approval',
+        organization: 'Finance & Accounting',
+        author: 'Finance Audit Committee',
+        date: today,
+        docId: 'FIN-AUD-2026',
+        version: 'v1.0',
+        accentColor: '#1e3a5f',
+      },
+      { id: nextId('pb'), type: 'pagebreak' },
+      { id: nextId('h'), type: 'heading', level: 1, html: 'Budget Variance Breakdown', align: 'left' },
+      {
+        id: nextId('tbl'),
+        type: 'table',
+        caption: 'Cost Center Budget Comparison',
+        hasHeaderRow: true,
+        striped: true,
+        showGridLines: true,
+        keepOnSinglePage: true,
+        colWidths: [34, 22, 22, 22],
+        rows: [
+          [
+            createCell({ raw: 'Cost Category', bold: true }),
+            createCell({ raw: 'Planned ($)', bold: true, align: 'right' }),
+            createCell({ raw: 'Actual ($)', bold: true, align: 'right' }),
+            createCell({ raw: 'Variance ($)', bold: true, align: 'right' }),
+          ],
+          [
+            createCell({ raw: 'Equipment & Tooling' }),
+            createCell({ raw: '45000', align: 'right', numberFormat: 'currency-usd' }),
+            createCell({ raw: '42800', align: 'right', numberFormat: 'currency-usd' }),
+            createCell({ raw: '=B2-C2', align: 'right', numberFormat: 'currency-usd' }),
+          ],
+          [
+            createCell({ raw: 'Software & Licensing' }),
+            createCell({ raw: '18000', align: 'right', numberFormat: 'currency-usd' }),
+            createCell({ raw: '17500', align: 'right', numberFormat: 'currency-usd' }),
+            createCell({ raw: '=B3-C3', align: 'right', numberFormat: 'currency-usd' }),
+          ],
+          [
+            createCell({ raw: 'Total', bold: true, bgColor: '#f1f5f9' }),
+            createCell({ raw: '=SUM(B2:B3)', bold: true, align: 'right', numberFormat: 'currency-usd', bgColor: '#f1f5f9' }),
+            createCell({ raw: '=SUM(C2:C3)', bold: true, align: 'right', numberFormat: 'currency-usd', bgColor: '#f1f5f9' }),
+            createCell({ raw: '=SUM(D2:D3)', bold: true, align: 'right', numberFormat: 'currency-usd', bgColor: '#e0f2fe', color: '#0369a1' }),
+          ],
+        ],
       },
     ],
   };

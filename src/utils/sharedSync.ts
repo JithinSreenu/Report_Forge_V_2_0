@@ -16,6 +16,11 @@ interface DesktopBridge {
   onOpenedExternalFile?: (cb: (payload: { filePath: string; fileName: string; base64: string }) => void) => void;
   openExternalFileDialog?: () => Promise<{ filePath: string; fileName: string; base64: string } | null>;
   openPathWithSystemApp?: (filePath: string) => Promise<boolean>;
+  setDirtyState?: (dirty: boolean) => void;
+  saveFileDialog?: (defaultFileName: string, content: string) => Promise<string | null>;
+  onSaveBeforeClose?: (cb: () => void) => void;
+  confirmCloseNow?: () => void;
+  savePdfDirect?: (defaultFileName: string) => Promise<string | null>;
 }
 
 declare global {

@@ -9,4 +9,10 @@ contextBridge.exposeInMainWorld('rfgDesktop', {
   onOpenedExternalFile: (cb) => ipcRenderer.on('rfg:opened-external-file', (_event, payload) => cb(payload)),
   openExternalFileDialog: () => ipcRenderer.invoke('rfg:open-external-dialog'),
   openPathWithSystemApp: (filePath) => ipcRenderer.invoke('rfg:open-path-external', filePath),
+  setDirtyState: (dirty) => ipcRenderer.send('rfg:set-dirty-state', dirty),
+  saveFileDialog: (defaultFileName, content) =>
+    ipcRenderer.invoke('rfg:save-file-dialog', { defaultFileName, content }),
+  onSaveBeforeClose: (cb) => ipcRenderer.on('rfg:save-before-close', () => cb()),
+  confirmCloseNow: () => ipcRenderer.send('rfg:confirm-close-now'),
+  savePdfDirect: (defaultFileName) => ipcRenderer.invoke('rfg:save-pdf', { defaultFileName }),
 });
