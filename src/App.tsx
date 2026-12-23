@@ -5,6 +5,7 @@ import {
   BookMarked,
   CheckCircle2,
   ClipboardPaste,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -13,6 +14,7 @@ import {
   GripVertical,
   HelpCircle,
   LayoutTemplate,
+  MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -30,6 +32,9 @@ import {
 import logoSvg from './assets/reportforge-logo.svg';
 import { BatchReportModal } from './components/BatchReportModal';
 import { BlockRenderer } from './components/BlockRenderer';
+import { CommentsDrawer } from './components/CommentsDrawer';
+import { CoverDesignerModal } from './components/CoverDesignerModal';
+import { VersionHistoryModal } from './components/VersionHistoryModal';
 import { DocumentImportModal } from './components/DocumentImportModal';
 import { FormulaBar } from './components/FormulaBar';
 import { MenuBar, type TopMenuDefinition } from './components/MenuBar';
@@ -50,6 +55,7 @@ import { TemplateLibraryModal } from './components/TemplateLibraryModal';
 import { createStandardReportDocument, DEFAULT_PAGE_SETUP, DEFAULT_REPORT_SETTINGS } from './data/defaultReport';
 import type {
   CheckState,
+  CoverBlock,
   DocBlock,
   ParagraphBlock,
   ReportDocument,
@@ -68,10 +74,12 @@ import {
   exportWordDocHtml,
 } from './utils/exportHelpers';
 import { detectAutoRange } from './utils/formulaCatalog';
+import { parseRichClipboardBlocks } from './utils/clipboardRichParser';
 import { runOfflineOcrDetailed } from './utils/offlineOcr';
 import {
   computeHeadingNumbers,
   computePageNumberLabel,
+  computeTableAndFigureEntries,
   computeTocEntries,
   detectFreeMoveCollisions,
   getPageDimensionsMm,
@@ -105,6 +113,7 @@ import {
   type CellRangeSelection,
 } from './utils/tableOps';
 import { resetDocumentVariableValues } from './utils/templateLibrary';
+import { saveSnapshot } from './utils/versionHistory';
 import './App.css';
 
 const STORAGE_KEY = 'reportforge_doc_v1';
@@ -171,6 +180,15 @@ export function App() {
   const [showBatchGenerator, setShowBatchGenerator] = useState(false);
   const [showCompleteIndex, setShowCompleteIndex] = useState(false);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
+  const [showCoverDesigner, setShowCoverDesigner] = useState(false);
+  const [showVersionHistory, setShowVersionHistory] = useState(false);
+  const [showCommentsDrawer, setShowCommentsDrawer] = useState(false);
+  const [pasteSpecialState, setPasteSpecialState] = useState<{
+    blockIds: string[];
+    rawHtml: string;
+    rawPlain: string;
+  } | null>(null);
+  const [selectedBlockIds, setSelectedBlockIds] = useState<string[]>([]);
   const [activePrintOpts, setActivePrintOpts] = useState<PrintExecutionOptions | null>(null);
   const [activePhysicalPage, setActivePhysicalPage] = useState<number>(1);
   const [draggingPageNum, setDraggingPageNum] = useState<number | null>(null);
@@ -534,6 +552,25 @@ export function App() {
     () => getTocPhysicalPages(pages, doc.blocks),
     [doc.blocks, pages]
   );
+
+  const listOfTablesEntries = useMemo(
+    () => computeTableAndFigureEntries('tables', doc.blocks, pages, doc.pageSetup.pageNumbers, tocPhysicalPages),
+    [doc.blocks, doc.pageSetup.pageNumbers, pages, tocPhysicalPages]
+  );
+
+  const listOfFiguresEntries = useMemo(
+    () => computeTableAndFigureEntries('figures', doc.blocks, pages, doc.pageSetup.pageNumbers, tocPhysicalPages),
+    [doc.blocks, doc.pageSetup.pageNumbers, pages, tocPhysicalPages]
+  );
+
+  // Automatic periodic crash-recovery snapshot (every 2 minutes when edits exist)
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const timer = window.setInterval(() => {
+      saveSnapshot(doc, `Auto-Backup (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`, 'auto');
+    }, 120000);
+    return () => window.clearInterval(timer);
+  }, [doc, hasUnsavedChanges]);
 
   const headingNumbers = useMemo(
     () => computeHeadingNumbers(doc.blocks, doc.defaults.autoNumberHeadings),
@@ -976,7 +1013,14 @@ export function App() {
 
       const mod = e.ctrlKey || e.metaKey;
 
-      // Universal keyboard Delete / Backspace for selected block/object
+      // Escape clears multi-block selection cleanly
+      if (e.key === 'Escape' && selectedBlockIds.length > 0) {
+        e.preventDefault();
+        setSelectedBlockIds([]);
+        return;
+      }
+
+      // Universal keyboard Delete / Backspace for selected block(s) / object
       if (!mod && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace')) {
         const isNativeTextField =
           ae instanceof HTMLInputElement ||
@@ -984,16 +1028,67 @@ export function App() {
           ae instanceof HTMLSelectElement ||
           Boolean(ae?.isContentEditable);
         const inTableCell = Boolean(ae?.closest('td.report-cell'));
-        if (!isNativeTextField && !inTableCell && activeBlockId) {
-          e.preventDefault();
-          deleteBlock(activeBlockId);
-          return;
+        if (!isNativeTextField && !inTableCell) {
+          if (selectedBlockIds.length > 0) {
+            e.preventDefault();
+            const killSet = new Set(selectedBlockIds);
+            commitDoc((prev) => {
+              const kept = prev.blocks.filter((b) => !killSet.has(b.id));
+              return {
+                ...prev,
+                blocks:
+                  kept.length > 0
+                    ? kept
+                    : [{ id: nextId('p'), type: 'paragraph', html: '', align: 'left', listType: 'none', indent: 0 }],
+              };
+            });
+            setSelectedBlockIds([]);
+            setActiveBlockId(null);
+            return;
+          }
+          if (activeBlockId) {
+            e.preventDefault();
+            deleteBlock(activeBlockId);
+            return;
+          }
         }
       }
 
       if (!mod) return;
 
       const key = e.key.toLowerCase();
+
+      // Software-style Ctrl+A: never select chrome/sidebar like a raw webpage!
+      if (key === 'a' && !e.shiftKey && !e.altKey) {
+        const isInputField = ae instanceof HTMLInputElement || ae instanceof HTMLTextAreaElement;
+        if (isInputField) return; // native select-all inside single field
+        if (ae?.isContentEditable) return; // native select-all inside that single text block/textbox
+        if (activeTable && activeCell && activeCell.blockId === activeTable.id) {
+          const allSelected =
+            selectedRange &&
+            selectedRange.blockId === activeTable.id &&
+            selectedRange.startRow === 0 &&
+            selectedRange.startCol === 0 &&
+            selectedRange.endRow === activeTable.rows.length - 1 &&
+            selectedRange.endCol === (activeTable.rows[0]?.length ?? 1) - 1;
+          if (!allSelected) {
+            e.preventDefault();
+            window.getSelection()?.removeAllRanges();
+            setSelectedRange({
+              blockId: activeTable.id,
+              startRow: 0,
+              startCol: 0,
+              endRow: activeTable.rows.length - 1,
+              endCol: Math.max(0, (activeTable.rows[0]?.length ?? 1) - 1),
+            });
+            return;
+          }
+        }
+        e.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        setSelectedBlockIds(doc.blocks.map((b) => b.id));
+        return;
+      }
 
       // Ctrl+Delete deletes the entire active block even when inside a cell or text field
       if (e.key === 'Delete' && activeBlockId) {
@@ -1269,6 +1364,7 @@ export function App() {
     activeCell,
     activeTable,
     blockClipboard,
+    commitDoc,
     copyBlock,
     cutBlock,
     deleteBlock,
@@ -1278,6 +1374,7 @@ export function App() {
     handleUndo,
     insertBlockAfterActive,
     pasteBlockRelative,
+    selectedBlockIds,
     selectedRange,
     updateBlock,
   ]);
@@ -1387,6 +1484,7 @@ export function App() {
 
   const finalizeDocumentWithIndex = useCallback(
     (opts: { afterPage: number; autoUpdate: boolean; excludePageNumber: boolean; title: string }) => {
+      saveSnapshot(doc, 'Before Complete & Index', 'milestone');
       const tocBlkId = nextId('toc');
       commitDoc((prev) => {
         const cleanBlocks: DocBlock[] = prev.blocks
@@ -1449,7 +1547,7 @@ export function App() {
       });
       setActiveBlockId(tocBlkId);
     },
-    [commitDoc, measurements]
+    [commitDoc, doc, measurements]
   );
 
   const handleSplitTableIntoTwoParts = useCallback(
@@ -1627,6 +1725,10 @@ export function App() {
         {
           label: 'New from Templates...',
           onClick: () => setShowTemplates(true),
+        },
+        {
+          label: 'Version History & Auto-Backups...',
+          onClick: () => setShowVersionHistory(true),
         },
         {
           label: 'Classified Template Library (Tables & Reports)...',
@@ -1915,6 +2017,11 @@ export function App() {
       label: 'Insert',
       items: [
         {
+          label: 'Cover Page Designer (8 Presets)...',
+          onClick: () => setShowCoverDesigner(true),
+        },
+        { divider: true, label: '' },
+        {
           label: 'Paragraph',
           onClick: () =>
             insertBlockAfterActive({
@@ -1991,6 +2098,64 @@ export function App() {
               maxLevel: 3,
               showPageNumbers: true,
               dotLeader: true,
+            }),
+        },
+        {
+          label: 'List of Tables (Auto-Numbered)',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('lot'),
+              type: 'list-items',
+              kind: 'tables',
+              title: 'List of Tables',
+              showPageNumbers: true,
+              dotLeader: true,
+            }),
+        },
+        {
+          label: 'List of Figures & Charts',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('lof'),
+              type: 'list-items',
+              kind: 'figures',
+              title: 'List of Figures',
+              showPageNumbers: true,
+              dotLeader: true,
+            }),
+        },
+        {
+          label: 'Live SVG Chart (Bar / Line / Pie)',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('chr'),
+              type: 'chart',
+              title: 'Data Summary Chart',
+              chartKind: 'bar',
+              sourceTableId: allTables[0]?.id ?? '',
+              labelCol: 0,
+              valueCols: [1],
+              heightPx: 240,
+              palette: 'corporate',
+              showValues: true,
+              showLegend: true,
+              align: 'center',
+            }),
+        },
+        {
+          label: 'QR Code / Barcode (Offline)',
+          onClick: () =>
+            insertBlockAfterActive({
+              id: nextId('qr'),
+              type: 'qr',
+              mode: 'qr',
+              value: doc.title || 'REPORTFORGE-DOC',
+              caption: 'Scan to verify Document ID',
+              sizePx: 112,
+              color: '#0f172a',
+              bgColor: '#ffffff',
+              align: 'center',
+              autoFromDoc: true,
             }),
         },
         {
@@ -2318,6 +2483,25 @@ export function App() {
           >
             {darkMode ? <Sun size={14} /> : <Moon size={14} />}
           </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => setShowVersionHistory(true)}
+            title="Version History & Crash-Recovery Auto-Backups"
+          >
+            <Clock size={14} /> History
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={() => setShowCommentsDrawer((v) => !v)}
+            title="Toggle Non-Printing Review Comments Panel"
+          >
+            <MessageSquare size={14} />
+            {(doc.comments ?? []).filter((c) => !c.resolved).length > 0
+              ? ` ${(doc.comments ?? []).filter((c) => !c.resolved).length}`
+              : ''}
+          </button>
           <button type="button" className="top-btn" onClick={() => setShowShortcuts(true)} title="MS Office & Universal Shortcuts">
             <HelpCircle size={14} />
           </button>
@@ -2349,6 +2533,7 @@ export function App() {
           onToggleMarginGuides={() => setShowMarginGuides((g) => !g)}
           onOpenWatermark={() => setShowWatermarkModal(true)}
           onOpenDocImport={() => setShowDocImport(true)}
+          onOpenCoverDesigner={() => setShowCoverDesigner(true)}
           onOpenBatchGenerator={() => setShowBatchGenerator(true)}
           onResetVariableData={() => commitDoc((prev) => resetDocumentVariableValues(prev))}
           highlightFixedVar={highlightFixedVar}
@@ -2571,27 +2756,58 @@ export function App() {
             ) {
               return;
             }
+            const html = e.clipboardData?.getData('text/html') || '';
+            const plain = e.clipboardData?.getData('text/plain') || '';
             const items = Array.from(e.clipboardData?.items ?? []);
             const imgItem = items.find((it) => it.type.startsWith('image/'));
-            if (!imgItem) return;
-            const file = imgItem.getAsFile();
-            if (!file) return;
-            e.preventDefault();
-            const reader = new FileReader();
-            reader.onload = () => {
-              if (typeof reader.result === 'string') {
-                insertBlockAfterActive({
-                  id: nextId('img'),
-                  type: 'image',
-                  src: reader.result,
-                  alt: 'Pasted Figure',
-                  caption: 'Pasted Screenshot / Figure',
-                  widthPercent: 75,
-                  align: 'center',
-                });
+            if (imgItem && !/<table[\s>]/i.test(html)) {
+              const file = imgItem.getAsFile();
+              if (file) {
+                e.preventDefault();
+                const reader = new FileReader();
+                reader.onload = () => {
+                  if (typeof reader.result === 'string') {
+                    insertBlockAfterActive({
+                      id: nextId('img'),
+                      type: 'image',
+                      src: reader.result,
+                      alt: 'Pasted Figure',
+                      caption: 'Pasted Screenshot / Figure',
+                      widthPercent: 75,
+                      align: 'center',
+                    });
+                  }
+                };
+                reader.readAsDataURL(file);
+                return;
               }
-            };
-            reader.readAsDataURL(file);
+            }
+            // Rich multi-block paste from Word, Excel, Google Docs, Webpages, or ReportForge!
+            const parsedBlocks = parseRichClipboardBlocks(html, plain);
+            if (parsedBlocks.length > 0) {
+              e.preventDefault();
+              commitDoc((prev) => {
+                const idx = activeBlockId
+                  ? prev.blocks.findIndex((b) => b.id === activeBlockId)
+                  : prev.blocks.length - 1;
+                const copy = [...prev.blocks];
+                copy.splice(idx >= 0 ? idx + 1 : copy.length, 0, ...parsedBlocks);
+                return { ...prev, blocks: copy };
+              });
+              setActiveBlockId(parsedBlocks[0].id);
+              if (html) {
+                setPasteSpecialState({
+                  blockIds: parsedBlocks.map((b) => b.id),
+                  rawHtml: html,
+                  rawPlain: plain,
+                });
+                window.setTimeout(() => {
+                  setPasteSpecialState((curr) =>
+                    curr && curr.blockIds[0] === parsedBlocks[0].id ? null : curr
+                  );
+                }, 10000);
+              }
+            }
           }}
         >
           <div
@@ -3037,9 +3253,12 @@ export function App() {
                           key={`${slice.blockId}_${sIdx}`}
                           data-wrap-block-id={block.id}
                           className={`doc-block-wrap ${isActive ? 'active-block' : ''} ${
+                            selectedBlockIds.includes(block.id) ? 'multi-selected' : ''
+                          } ${
                             isDragTop ? 'drag-over-top' : ''
                           } ${isDragBottom ? 'drag-over-bottom' : ''}`}
                           onClick={() => {
+                            if (selectedBlockIds.length > 0) setSelectedBlockIds([]);
                             if (copiedFormat && block.type !== 'table') {
                               applyCopiedFormatToBlock(block.id);
                             } else {
@@ -3264,6 +3483,10 @@ export function App() {
                               onRedo={handleRedo}
                               onTransferToPageAtPoint={transferBlockToPageAtPoint}
                               onSplitTableIntoTwoParts={handleSplitTableIntoTwoParts}
+                              onOpenCoverDesigner={() => setShowCoverDesigner(true)}
+                              listOfTablesEntries={listOfTablesEntries}
+                              listOfFiguresEntries={listOfFiguresEntries}
+                              docMeta={{ title: doc.title, id: doc.id, updatedAt: doc.updatedAt }}
                               onScanImageTableWithOcr={async (imgSrc, blockId) => {
                                 const res = await runOfflineOcrDetailed(imgSrc, {
                                   enhanceContrast: true,
@@ -3408,6 +3631,48 @@ export function App() {
             })}
           </div>
         </main>
+        {showCommentsDrawer && (
+          <CommentsDrawer
+            comments={doc.comments ?? []}
+            activeBlockId={activeBlockId}
+            onAddComment={(blockId, author, text) =>
+              commitDoc((prev) => ({
+                ...prev,
+                comments: [
+                  {
+                    id: nextId('cmt'),
+                    blockId,
+                    author,
+                    text,
+                    createdAt: new Date().toISOString(),
+                    resolved: false,
+                  },
+                  ...(prev.comments ?? []),
+                ],
+              }))
+            }
+            onToggleResolve={(commentId) =>
+              commitDoc((prev) => ({
+                ...prev,
+                comments: (prev.comments ?? []).map((c) =>
+                  c.id === commentId ? { ...c, resolved: !c.resolved } : c
+                ),
+              }))
+            }
+            onDeleteComment={(commentId) =>
+              commitDoc((prev) => ({
+                ...prev,
+                comments: (prev.comments ?? []).filter((c) => c.id !== commentId),
+              }))
+            }
+            onJumpToBlock={(blockId) => {
+              setActiveBlockId(blockId);
+              const el = document.querySelector<HTMLElement>(`[data-wrap-block-id="${blockId}"]`);
+              el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }}
+            onClose={() => setShowCommentsDrawer(false)}
+          />
+        )}
       </div>
 
       {/* Hidden Offscreen Measurement Sandbox for Accurate Pagination */}
@@ -3511,6 +3776,181 @@ export function App() {
           onClose={() => setShowTemplates(false)}
         />
       )}
+      {selectedBlockIds.length > 0 && (
+        <div className="multi-select-banner no-print">
+          <span>{selectedBlockIds.length} block(s) selected</span>
+          <button
+            type="button"
+            className="pp-btn"
+            style={{ padding: '2px 8px', fontSize: 11 }}
+            onClick={() => {
+              const first = doc.blocks.find((b) => b.id === selectedBlockIds[0]);
+              if (first) copyBlock(first.id);
+            }}
+          >
+            <Copy size={11} /> Copy
+          </button>
+          <button
+            type="button"
+            className="pp-btn"
+            style={{ padding: '2px 8px', fontSize: 11, background: '#dc2626', borderColor: '#b91c1c', color: '#fff' }}
+            onClick={() => {
+              const killSet = new Set(selectedBlockIds);
+              commitDoc((prev) => {
+                const kept = prev.blocks.filter((b) => !killSet.has(b.id));
+                return {
+                  ...prev,
+                  blocks:
+                    kept.length > 0
+                      ? kept
+                      : [{ id: nextId('p'), type: 'paragraph', html: '', align: 'left', listType: 'none', indent: 0 }],
+                };
+              });
+              setSelectedBlockIds([]);
+              setActiveBlockId(null);
+            }}
+          >
+            <Trash2 size={11} /> Delete All
+          </button>
+          <button
+            type="button"
+            className="pp-btn"
+            style={{ padding: '2px 8px', fontSize: 11 }}
+            onClick={() => setSelectedBlockIds([])}
+          >
+            Clear (Esc)
+          </button>
+        </div>
+      )}
+
+      {showCoverDesigner && (
+        <CoverDesignerModal
+          existingCover={(doc.blocks.find((b) => b.type === 'cover') as CoverBlock | undefined) ?? null}
+          defaults={doc.defaults}
+          documentTitle={doc.title}
+          onApply={(cover, insertAtTop) => {
+            commitDoc((prev) => {
+              if (insertAtTop) {
+                const nextBlocks: DocBlock[] =
+                  prev.blocks[0]?.type === 'pagebreak'
+                    ? [cover, ...prev.blocks]
+                    : [cover, { id: nextId('pb'), type: 'pagebreak' }, ...prev.blocks];
+                return { ...prev, blocks: nextBlocks };
+              }
+              return {
+                ...prev,
+                blocks: prev.blocks.map((b) => (b.id === cover.id ? cover : b)),
+              };
+            });
+            setActiveBlockId(cover.id);
+          }}
+          onClose={() => setShowCoverDesigner(false)}
+        />
+      )}
+
+      {pasteSpecialState && (
+        <div className="paste-special-chip no-print">
+          <span>Paste Special:</span>
+          <button
+            type="button"
+            className="pp-btn active"
+            style={{ padding: '2px 7px', fontSize: 11 }}
+            onClick={() => setPasteSpecialState(null)}
+          >
+            Keep Source
+          </button>
+          <button
+            type="button"
+            className="pp-btn"
+            style={{ padding: '2px 7px', fontSize: 11 }}
+            onClick={() => {
+              const idSet = new Set(pasteSpecialState.blockIds);
+              commitDoc((prev) => ({
+                ...prev,
+                blocks: prev.blocks.map((b) => {
+                  if (!idSet.has(b.id)) return b;
+                  if (b.type === 'paragraph' || b.type === 'heading') {
+                    return {
+                      ...b,
+                      fontFamily: undefined,
+                      fontSize: undefined,
+                      color: undefined,
+                      html: stripHtmlToText(b.html),
+                    };
+                  }
+                  if (b.type === 'table') {
+                    return {
+                      ...b,
+                      hasHeaderRow: true,
+                      striped: true,
+                      rows: b.rows.map((row) =>
+                        row.map((c) => ({
+                          ...c,
+                          bgColor: undefined,
+                          color: undefined,
+                          fontFamily: undefined,
+                          fontSize: undefined,
+                        }))
+                      ),
+                    };
+                  }
+                  return b;
+                }),
+              }));
+              setPasteSpecialState(null);
+            }}
+          >
+            Match Theme
+          </button>
+          <button
+            type="button"
+            className="pp-btn"
+            style={{ padding: '2px 7px', fontSize: 11 }}
+            onClick={() => {
+              const idSet = new Set(pasteSpecialState.blockIds);
+              const plainParas: DocBlock[] = (pasteSpecialState.rawPlain || '')
+                .split(/\r?\n\s*\r?\n/)
+                .filter((p) => p.trim())
+                .map((p) => ({
+                  id: nextId('p'),
+                  type: 'paragraph' as const,
+                  html: p.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\r?\n/g, '<br>'),
+                  align: 'left' as const,
+                  listType: 'none' as const,
+                  indent: 0,
+                }));
+              if (plainParas.length > 0) {
+                commitDoc((prev) => {
+                  const firstIdx = prev.blocks.findIndex((b) => idSet.has(b.id));
+                  const filtered = prev.blocks.filter((b) => !idSet.has(b.id));
+                  filtered.splice(firstIdx >= 0 ? firstIdx : filtered.length, 0, ...plainParas);
+                  return { ...prev, blocks: filtered };
+                });
+              }
+              setPasteSpecialState(null);
+            }}
+          >
+            Plain Text
+          </button>
+          <button
+            type="button"
+            className="pp-btn"
+            style={{ padding: '2px 5px', fontSize: 11 }}
+            onClick={() => setPasteSpecialState(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {showVersionHistory && (
+        <VersionHistoryModal
+          currentDoc={doc}
+          onRestore={(restoredDoc) => commitDoc(() => restoredDoc)}
+          onClose={() => setShowVersionHistory(false)}
+        />
+      )}
+
       {showPrintPreview && (
         <PrintPreviewModal
           doc={doc}
@@ -3957,6 +4397,18 @@ export function App() {
                 Paste Copied Block Below
               </button>
             )}
+            <button
+              type="button"
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                setActiveBlockId(ctxBlock.id);
+                setShowCommentsDrawer(true);
+                setBlockContextMenu(null);
+              }}
+            >
+              + Add Review Comment
+            </button>
             <button
               type="button"
               className="tool-btn"

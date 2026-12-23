@@ -3,7 +3,10 @@ import { Move, RotateCcw } from 'lucide-react';
 import type { CheckState, ReportDefaults, TableBlock, TableCell } from '../types/document';
 import { extractReferencedCellKeys, filterFormulaCatalog } from '../utils/formulaCatalog';
 import { evaluateCellValidation, evaluateTable, formatCellRef } from '../utils/formulaEngine';
-import { parseClipboardTableData } from '../utils/spatialTableParser';
+import {
+  parseRichClipboardTable,
+  serializeTableSelectionToRichHtml,
+} from '../utils/clipboardRichParser';
 import {
   createCell,
   deleteTableColumn,
@@ -432,20 +435,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
       )
       .join('\n');
 
-    const htmlRows = block.rows
-      .slice(rMin, rMax + 1)
-      .map((rowSlice, rOff) => {
-        const tds = rowSlice
-          .slice(cMin, cMax + 1)
-          .map((_, cOff) => {
-            const val = evaluated[rMin + rOff]?.[cMin + cOff]?.display ?? '';
-            return `<td>${val.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</td>`;
-          })
-          .join('');
-        return `<tr>${tds}</tr>`;
-      })
-      .join('');
-    const htmlTable = `<table><tbody>${htmlRows}</tbody></table>`;
+    const htmlTable = serializeTableSelectionToRichHtml(block, evaluated, rMin, rMax, cMin, cMax);
 
     if (navigator.clipboard && typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
       const item = new ClipboardItem({
@@ -989,17 +979,30 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                         if (isMeasurement || isEditing) return;
                         const html = e.clipboardData?.getData('text/html') || '';
                         const text = e.clipboardData?.getData('text/plain') || '';
-                        const matrix = parseClipboardTableData(html, text);
-                        if (!matrix || matrix.length === 0) return;
+                        const parsedTbl = parseRichClipboardTable(html, text);
+                        if (!parsedTbl || parsedTbl.rows.length === 0) return;
 
-                        if (matrix.length === 1 && matrix[0].length === 1 && cell.kind === 'text') {
+                        if (parsedTbl.rows.length === 1 && parsedTbl.rows[0].length === 1 && cell.kind === 'text') {
                           e.preventDefault();
-                          updateCell(rIdx, cIdx, { raw: matrix[0][0].trim() });
+                          const single = parsedTbl.rows[0][0];
+                          updateCell(rIdx, cIdx, {
+                            raw: single.raw,
+                            bgColor: single.bgColor ?? cell.bgColor,
+                            color: single.color ?? cell.color,
+                            fontFamily: single.fontFamily ?? cell.fontFamily,
+                            fontSize: single.fontSize ?? cell.fontSize,
+                            bold: single.bold ?? cell.bold,
+                            italic: single.italic ?? cell.italic,
+                            underline: single.underline ?? cell.underline,
+                            align: single.align ?? cell.align,
+                          });
                           return;
                         }
                         e.preventDefault();
-                        const neededRows = rIdx + matrix.length;
-                        const neededCols = cIdx + Math.max(...matrix.map((r) => r.length));
+                        const srcRows = parsedTbl.rows;
+                        const srcCols = Math.max(...srcRows.map((r) => r.length));
+                        const neededRows = rIdx + srcRows.length;
+                        const neededCols = cIdx + srcCols;
                         let nextRows = block.rows.map((r) => [...r]);
                         const colCountCurr = nextRows[0]?.length ?? 1;
                         if (neededCols > colCountCurr) {
@@ -1013,43 +1016,39 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                             Array.from({ length: Math.max(colCountCurr, neededCols) }, () => createCell())
                           );
                         }
-                        matrix.forEach((pRow, rOff) => {
-                          pRow.forEach((val, cOff) => {
+                        srcRows.forEach((pRow, rOff) => {
+                          pRow.forEach((pCell, cOff) => {
                             const rr = rIdx + rOff;
                             const cc = cIdx + cOff;
-                            const trimmed = val.trim();
-                            if (trimmed === '✓' || trimmed === '✔' || trimmed === '☑') {
+                            if (pCell.mergedInto) {
                               nextRows[rr][cc] = {
-                                ...nextRows[rr][cc],
-                                kind: 'checkbox',
-                                checkState: 'checked',
-                                align: 'center',
-                              };
-                            } else if (trimmed === '✗' || trimmed === '✘' || trimmed === '✖') {
-                              nextRows[rr][cc] = {
-                                ...nextRows[rr][cc],
-                                kind: 'checkbox',
-                                checkState: 'crossed',
-                                align: 'center',
-                              };
-                            } else if (trimmed === '☐') {
-                              nextRows[rr][cc] = {
-                                ...nextRows[rr][cc],
-                                kind: 'checkbox',
-                                checkState: 'unchecked',
-                                align: 'center',
+                                ...pCell,
+                                mergedInto: {
+                                  r: rIdx + pCell.mergedInto.r,
+                                  c: cIdx + pCell.mergedInto.c,
+                                },
                               };
                             } else {
-                              nextRows[rr][cc] = { ...nextRows[rr][cc], kind: 'text', raw: trimmed };
+                              nextRows[rr][cc] = {
+                                ...pCell,
+                                id: nextRows[rr][cc]?.id || pCell.id,
+                              };
                             }
                           });
                         });
                         const finalCols = nextRows[0]?.length ?? 1;
                         const nextWidths =
-                          finalCols === block.colWidths.length
+                          rIdx === 0 && cIdx === 0 && parsedTbl.colWidths.length === finalCols
+                            ? parsedTbl.colWidths
+                            : finalCols === block.colWidths.length
                             ? block.colWidths
                             : Array.from({ length: finalCols }, () => Number((100 / finalCols).toFixed(2)));
-                        onUpdateBlock({ ...block, colWidths: nextWidths, rows: nextRows });
+                        onUpdateBlock({
+                          ...block,
+                          colWidths: nextWidths,
+                          rows: nextRows,
+                          hasHeaderRow: rIdx === 0 && cIdx === 0 ? parsedTbl.hasHeaderRow : block.hasHeaderRow,
+                        });
                       }}
                       onDoubleClick={(e) => {
                         if (isMeasurement) return;

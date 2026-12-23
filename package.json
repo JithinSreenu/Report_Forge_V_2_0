@@ -89,9 +89,11 @@
   },
   "dependencies": {
     "@tesseract.js-data/eng": "^1.0.0",
+    "@types/qrcode": "^1.5.6",
     "lucide-react": "^1.89.0",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^6.5.438",
+    "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tesseract.js": "^7.0.0",

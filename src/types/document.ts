@@ -179,6 +179,16 @@ export interface SignatureEntry {
   signatureImageUrl?: string;
 }
 
+export type CoverDesignId =
+  | 'corporate-navy'
+  | 'sidebar-accent'
+  | 'geometric-split'
+  | 'minimal-formal'
+  | 'dark-executive'
+  | 'framed-cert'
+  | 'blueprint-tech'
+  | 'hero-banner';
+
 export interface CoverBlock {
   id: string;
   type: 'cover';
@@ -191,7 +201,26 @@ export interface CoverBlock {
   docId: string;
   version: string;
   logoUrl?: string;
+  logoAlign?: 'left' | 'center' | 'right';
+  logoHeightPx?: number;
   accentColor?: string;
+  secondaryColor?: string;
+  bgColor?: string;
+  textColor?: string;
+  design?: CoverDesignId;
+  titleFontSize?: number;
+  fontFamily?: string;
+  titleAlign?: TextAlign;
+  bgImageUrl?: string;
+  bgImageOpacity?: number;
+  classification?: string;
+  footerNote?: string;
+  showBadge?: boolean;
+  showSubtitle?: boolean;
+  showMetaGrid?: boolean;
+  showBorderFrame?: boolean;
+  showAccentBar?: boolean;
+  showFooterStrip?: boolean;
 }
 
 export interface TocBlock {
@@ -393,6 +422,57 @@ export interface RevisionHistoryBlock {
   lockedFixed?: boolean;
 }
 
+export type ChartKind = 'bar' | 'line' | 'pie';
+export type ChartPalette = 'corporate' | 'emerald' | 'sunset' | 'monochrome';
+
+export interface ChartBlock {
+  id: string;
+  type: 'chart';
+  title: string;
+  chartKind: ChartKind;
+  sourceTableId: string; // linked TableBlock.id
+  labelCol: number; // 0-based column index for labels
+  valueCols: number[]; // 0-based column indices for numeric series
+  heightPx: number;
+  palette: ChartPalette;
+  showValues: boolean;
+  showLegend: boolean;
+  align: CellAlign;
+  lockedFixed?: boolean;
+}
+
+export interface QrBarcodeBlock {
+  id: string;
+  type: 'qr';
+  mode: 'qr' | 'barcode';
+  value: string;
+  caption: string;
+  sizePx: number;
+  color: string;
+  bgColor: string;
+  align: CellAlign;
+  autoFromDoc?: boolean; // auto-encodes doc title/id/version
+  lockedFixed?: boolean;
+}
+
+export interface ListOfItemsBlock {
+  id: string;
+  type: 'list-items';
+  kind: 'tables' | 'figures';
+  title: string;
+  showPageNumbers: boolean;
+  dotLeader: boolean;
+}
+
+export interface ReviewComment {
+  id: string;
+  blockId: string;
+  author: string;
+  text: string;
+  createdAt: string;
+  resolved: boolean;
+}
+
 export type DocBlock =
   | CoverBlock
   | TocBlock
@@ -406,6 +486,9 @@ export type DocBlock =
   | SignatureBlock
   | StampBlock
   | RevisionHistoryBlock
+  | ChartBlock
+  | QrBarcodeBlock
+  | ListOfItemsBlock
   | DividerBlock
   | PageBreakBlock;
 
@@ -434,6 +517,8 @@ export interface ReportDocument {
   defaults: ReportDefaults;
   pageSetup: PageSetup;
   blocks: DocBlock[];
+  /** Non-printing collaborative review comments attached to block IDs */
+  comments?: ReviewComment[];
 }
 
 export interface TocEntry {

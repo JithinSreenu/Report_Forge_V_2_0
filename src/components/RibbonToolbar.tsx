@@ -5,6 +5,7 @@ import {
   AlignLeft,
   AlignRight,
   Award,
+  BarChart3,
   Bold,
   BookMarked,
   CheckSquare,
@@ -28,8 +29,10 @@ import {
   Minus,
   Outdent,
   Paintbrush,
+  Palette,
   PenTool,
   Plus,
+  QrCode,
   RotateCcw,
   Save,
   ScanText,
@@ -109,6 +112,7 @@ interface RibbonToolbarProps {
   onInsertFormulaSnippet: (fnPrefix: string) => void;
   onOpenWatermark: () => void;
   onOpenDocImport?: () => void;
+  onOpenCoverDesigner?: () => void;
   onOpenTemplateLibrary?: (mode?: 'browse' | 'save-table' | 'save-report') => void;
   onSaveTableTemplate?: (table: TableBlock) => void;
   onResetVariableData?: () => void;
@@ -140,6 +144,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onInsertFormulaSnippet,
   onOpenWatermark,
   onOpenDocImport,
+  onOpenCoverDesigner,
   onOpenTemplateLibrary,
   onSaveTableTemplate,
   onResetVariableData,
@@ -876,6 +881,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       {/* INSERT TAB */}
       {activeTab === 'insert' && (
         <div className="ribbon-toolbar">
+          {onOpenCoverDesigner && (
+            <div className="ribbon-group">
+              <button
+                type="button"
+                className="tool-btn active"
+                title="Design or insert a styled Cover Page (8 presets, colors, logo, background photo)"
+                onClick={onOpenCoverDesigner}
+              >
+                <Palette size={14} /> Cover Design
+              </button>
+            </div>
+          )}
           <div className="ribbon-group">
             <button
               type="button"
@@ -1162,6 +1179,85 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               onClick={() => onInsertBlock(createRevisionBlock())}
             >
               <History size={14} /> Revision Table
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              title="Insert Live Vector SVG Chart (Bar / Line / Pie) linked to a Table"
+              onClick={() => {
+                const firstTbl = doc.blocks.find((b) => b.type === 'table');
+                onInsertBlock({
+                  id: nextId('chr'),
+                  type: 'chart',
+                  title: 'Data Summary Chart',
+                  chartKind: 'bar',
+                  sourceTableId: firstTbl?.id ?? '',
+                  labelCol: 0,
+                  valueCols: [1],
+                  heightPx: 240,
+                  palette: 'corporate',
+                  showValues: true,
+                  showLegend: true,
+                  align: 'center',
+                });
+              }}
+            >
+              <BarChart3 size={14} /> Chart
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              title="Insert Offline QR Code or Code 128 Barcode"
+              onClick={() =>
+                onInsertBlock({
+                  id: nextId('qr'),
+                  type: 'qr',
+                  mode: 'qr',
+                  value: doc.title || 'REPORTFORGE-DOC',
+                  caption: 'Scan to verify Document ID',
+                  sizePx: 112,
+                  color: '#0f172a',
+                  bgColor: '#ffffff',
+                  align: 'center',
+                  autoFromDoc: true,
+                })
+              }
+            >
+              <QrCode size={14} /> QR / Barcode
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              title="Insert Auto-Numbered List of Tables"
+              onClick={() =>
+                onInsertBlock({
+                  id: nextId('lot'),
+                  type: 'list-items',
+                  kind: 'tables',
+                  title: 'List of Tables',
+                  showPageNumbers: true,
+                  dotLeader: true,
+                })
+              }
+            >
+              List of Tables
+            </button>
+            <button
+              type="button"
+              className="tool-btn"
+              title="Insert Auto-Numbered List of Figures & Charts"
+              onClick={() =>
+                onInsertBlock({
+                  id: nextId('lof'),
+                  type: 'list-items',
+                  kind: 'figures',
+                  title: 'List of Figures',
+                  showPageNumbers: true,
+                  dotLeader: true,
+                })
+              }
+            >
+              List of Figures
             </button>
             {onOpenBatchGenerator && (
               <button

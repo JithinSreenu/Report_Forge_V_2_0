@@ -308,6 +308,12 @@ export function paginateBlocks(
         return b.shape === 'seal' ? 124 : 74;
       case 'revision':
         return 50 + b.entries.length * 32;
+      case 'chart':
+        return (b.heightPx || 240) + 60;
+      case 'qr':
+        return (b.mode === 'barcode' ? Math.max(70, b.sizePx * 0.52) : b.sizePx) + 52;
+      case 'list-items':
+        return 120;
       case 'divider':
         return 20;
       case 'pagebreak':
@@ -680,6 +686,81 @@ export function getTocEntriesForBlock(
   }
 
   return computeTocEntries(blocks, pages, defaults, pageNumberConfig, tocBlock.maxLevel, tocPhysicalPages);
+}
+
+export function computeTableAndFigureEntries(
+  kind: 'tables' | 'figures',
+  blocks: DocBlock[],
+  pages: PaginatedPage[],
+  pageNumberConfig: PageNumberConfig,
+  tocPhysicalPages?: Set<number>
+): TocEntry[] {
+  const blockPageMap = new Map<string, number>();
+  for (const page of pages) {
+    for (const slice of page.slices) {
+      if (!blockPageMap.has(slice.blockId)) {
+        blockPageMap.set(slice.blockId, page.physicalPage);
+      }
+    }
+  }
+  const totalPages = pages.length;
+  const entries: TocEntry[] = [];
+  let seq = 0;
+  for (const b of blocks) {
+    if (kind === 'tables' && b.type === 'table') {
+      seq++;
+      const physicalPage = blockPageMap.get(b.id) ?? 1;
+      const formatted = computePageNumberLabel(
+        physicalPage,
+        totalPages,
+        {
+          ...pageNumberConfig,
+          format:
+            pageNumberConfig.format === 'page-of' || pageNumberConfig.format === 'page-x'
+              ? 'numeric'
+              : pageNumberConfig.format,
+          prefix: '',
+          suffix: '',
+        },
+        tocPhysicalPages
+      );
+      entries.push({
+        blockId: b.id,
+        level: 1,
+        numberLabel: `Table ${seq}:`,
+        text: b.caption?.trim() || `Table ${seq}`,
+        physicalPage,
+        displayPage: formatted ?? String(physicalPage),
+      });
+    } else if (kind === 'figures' && (b.type === 'image' || b.type === 'chart')) {
+      seq++;
+      const physicalPage = blockPageMap.get(b.id) ?? 1;
+      const formatted = computePageNumberLabel(
+        physicalPage,
+        totalPages,
+        {
+          ...pageNumberConfig,
+          format:
+            pageNumberConfig.format === 'page-of' || pageNumberConfig.format === 'page-x'
+              ? 'numeric'
+              : pageNumberConfig.format,
+          prefix: '',
+          suffix: '',
+        },
+        tocPhysicalPages
+      );
+      const label = b.type === 'image' ? b.caption?.trim() || b.alt || `Figure ${seq}` : b.title?.trim() || `Chart ${seq}`;
+      entries.push({
+        blockId: b.id,
+        level: 1,
+        numberLabel: `Figure ${seq}:`,
+        text: label,
+        physicalPage,
+        displayPage: formatted ?? String(physicalPage),
+      });
+    }
+  }
+  return entries;
 }
 
 export function reorderPagesInBlocks(

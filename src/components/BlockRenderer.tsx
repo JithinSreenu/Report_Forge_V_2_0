@@ -1,5 +1,5 @@
 import React from 'react';
-import { Lock, Plus, RefreshCw, Trash2, Unlock, Upload } from 'lucide-react';
+import { Lock, Plus, RefreshCw, Trash2, Unlock } from 'lucide-react';
 import type {
   ChecklistBlock,
   CoverBlock,
@@ -10,7 +10,10 @@ import type {
   TocEntry,
 } from '../types/document';
 import { nextId } from '../utils/tableOps';
+import { ChartBlockView } from './ChartBlockView';
+import { CoverPageView } from './CoverPageView';
 import { ImageBlockView } from './ImageBlockView';
+import { QrBarcodeBlockView } from './QrBarcodeBlockView';
 import { RevisionBlockView } from './RevisionBlockView';
 import { RichEditable } from './RichEditable';
 import { SignatureBlockView } from './SignatureBlockView';
@@ -60,6 +63,10 @@ interface BlockRendererProps {
   onRedo?: () => void;
   onTransferToPageAtPoint?: (blockId: string, clientX: number, clientY: number) => boolean;
   onSplitTableIntoTwoParts?: (tableId: string, splitAtRowIndex: number) => void;
+  onOpenCoverDesigner?: () => void;
+  listOfTablesEntries?: TocEntry[];
+  listOfFiguresEntries?: TocEntry[];
+  docMeta?: Pick<import('../types/document').ReportDocument, 'title' | 'id' | 'updatedAt'>;
 }
 
 export const BlockRenderer: React.FC<BlockRendererProps> = ({
@@ -95,6 +102,10 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
   onRedo,
   onTransferToPageAtPoint,
   onSplitTableIntoTwoParts,
+  onOpenCoverDesigner,
+  listOfTablesEntries = [],
+  listOfFiguresEntries = [],
+  docMeta,
 }) => {
   const startTextResize = (
     e: React.MouseEvent,
@@ -130,208 +141,15 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
 
   switch (block.type) {
     case 'cover': {
-      const cb = block as CoverBlock;
-      const accent = cb.accentColor || defaults.accentColor;
-      const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') {
-            onUpdateBlock({ ...cb, logoUrl: reader.result });
-          }
-        };
-        reader.readAsDataURL(file);
-      };
-
       return (
-        <div
-          className="cover-block"
-          style={{ fontFamily: defaults.fontFamily }}
-          onClick={() => onFocusBlock(cb.id)}
-        >
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16 }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="cover-accent-bar" style={{ backgroundColor: accent }} />
-                {isMeasurement ? (
-                  <div style={{ fontSize: '9.5pt', fontWeight: 700, letterSpacing: '0.1em', color: accent }}>
-                    {cb.badge}
-                  </div>
-                ) : (
-                  <input
-                    className="cover-editable-input"
-                    value={cb.badge}
-                    onChange={(e) => onUpdateBlock({ ...cb, badge: e.target.value })}
-                    style={{ fontSize: '9.5pt', fontWeight: 700, letterSpacing: '0.1em', color: accent }}
-                  />
-                )}
-              </div>
-
-              {cb.logoUrl ? (
-                <div style={{ position: 'relative' }}>
-                  <img
-                    src={cb.logoUrl}
-                    alt="Report Logo"
-                    style={{ maxHeight: 56, maxWidth: 160, objectFit: 'contain' }}
-                  />
-                  {!isMeasurement && (
-                    <button
-                      type="button"
-                      className="no-print"
-                      title="Remove logo"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateBlock({ ...cb, logoUrl: undefined });
-                      }}
-                      style={{
-                        position: 'absolute',
-                        top: -6,
-                        right: -6,
-                        width: 18,
-                        height: 18,
-                        borderRadius: '50%',
-                        border: '1px solid #cbd5e1',
-                        background: '#ffffff',
-                        cursor: 'pointer',
-                        fontSize: 10,
-                      }}
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-              ) : !isMeasurement ? (
-                <label
-                  className="tool-btn no-print"
-                  style={{ border: '1px dashed #cbd5e1', fontSize: 11, cursor: 'pointer' }}
-                >
-                  <Upload size={12} /> Add Logo
-                  <input type="file" accept="image/*" hidden onChange={handleLogoUpload} />
-                </label>
-              ) : null}
-            </div>
-
-            <div style={{ marginTop: 28 }}>
-              {isMeasurement ? (
-                <div style={{ fontSize: '26pt', fontWeight: 800, color: defaults.headingColor, lineHeight: 1.2 }}>
-                  {cb.title}
-                </div>
-              ) : (
-                <textarea
-                  className="cover-editable-input"
-                  rows={2}
-                  value={cb.title}
-                  onChange={(e) => onUpdateBlock({ ...cb, title: e.target.value })}
-                  style={{
-                    fontSize: '25pt',
-                    fontWeight: 800,
-                    color: defaults.headingColor,
-                    lineHeight: 1.2,
-                    resize: 'none',
-                  }}
-                />
-              )}
-
-              {isMeasurement ? (
-                <div style={{ fontSize: '13pt', color: '#475569', marginTop: 12, lineHeight: 1.4 }}>
-                  {cb.subtitle}
-                </div>
-              ) : (
-                <textarea
-                  className="cover-editable-input"
-                  rows={2}
-                  value={cb.subtitle}
-                  onChange={(e) => onUpdateBlock({ ...cb, subtitle: e.target.value })}
-                  style={{
-                    fontSize: '12.5pt',
-                    color: '#475569',
-                    marginTop: 10,
-                    lineHeight: 1.4,
-                    resize: 'none',
-                  }}
-                />
-              )}
-            </div>
-          </div>
-
-          <div
-            style={{
-              borderTop: '1px solid #e2e8f0',
-              paddingTop: 18,
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 10,
-              fontSize: '10pt',
-              color: '#334155',
-            }}
-          >
-            <div>
-              <div style={{ fontSize: '8.5pt', color: '#64748b', textTransform: 'uppercase' }}>Organization</div>
-              {isMeasurement ? (
-                <div>{cb.organization}</div>
-              ) : (
-                <input
-                  className="cover-editable-input"
-                  value={cb.organization}
-                  onChange={(e) => onUpdateBlock({ ...cb, organization: e.target.value })}
-                  style={{ fontWeight: 600 }}
-                />
-              )}
-            </div>
-            <div>
-              <div style={{ fontSize: '8.5pt', color: '#64748b', textTransform: 'uppercase' }}>Author / Team</div>
-              {isMeasurement ? (
-                <div>{cb.author}</div>
-              ) : (
-                <input
-                  className="cover-editable-input"
-                  value={cb.author}
-                  onChange={(e) => onUpdateBlock({ ...cb, author: e.target.value })}
-                  style={{ fontWeight: 600 }}
-                />
-              )}
-            </div>
-            <div>
-              <div style={{ fontSize: '8.5pt', color: '#64748b', textTransform: 'uppercase' }}>Date</div>
-              {isMeasurement ? (
-                <div>{cb.date}</div>
-              ) : (
-                <input
-                  className="cover-editable-input"
-                  value={cb.date}
-                  onChange={(e) => onUpdateBlock({ ...cb, date: e.target.value })}
-                />
-              )}
-            </div>
-            <div style={{ display: 'flex', gap: 10 }}>
-              <div style={{ flex: 1 }}>
-                <div style={{ fontSize: '8.5pt', color: '#64748b', textTransform: 'uppercase' }}>Document ID</div>
-                {isMeasurement ? (
-                  <div>{cb.docId}</div>
-                ) : (
-                  <input
-                    className="cover-editable-input"
-                    value={cb.docId}
-                    onChange={(e) => onUpdateBlock({ ...cb, docId: e.target.value })}
-                  />
-                )}
-              </div>
-              <div style={{ width: 80 }}>
-                <div style={{ fontSize: '8.5pt', color: '#64748b', textTransform: 'uppercase' }}>Version</div>
-                {isMeasurement ? (
-                  <div>{cb.version}</div>
-                ) : (
-                  <input
-                    className="cover-editable-input"
-                    value={cb.version}
-                    onChange={(e) => onUpdateBlock({ ...cb, version: e.target.value })}
-                  />
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
+        <CoverPageView
+          block={block as CoverBlock}
+          defaults={defaults}
+          isMeasurement={isMeasurement}
+          onFocusBlock={onFocusBlock}
+          onUpdateBlock={(next) => onUpdateBlock(next)}
+          onOpenDesigner={onOpenCoverDesigner}
+        />
       );
     }
 
@@ -926,6 +744,84 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
           onFocus={() => onFocusBlock(sb.id)}
           onUpdate={(next) => onUpdateBlock(next)}
         />
+      );
+    }
+
+    case 'chart': {
+      return (
+        <ChartBlockView
+          block={block}
+          allTables={allTables}
+          isActive={!isMeasurement && activeBlockId === block.id}
+          isMeasurement={isMeasurement}
+          onFocus={() => onFocusBlock(block.id)}
+          onUpdate={(next) => onUpdateBlock(next)}
+        />
+      );
+    }
+
+    case 'qr': {
+      return (
+        <QrBarcodeBlockView
+          block={block}
+          docMeta={docMeta}
+          isActive={!isMeasurement && activeBlockId === block.id}
+          isMeasurement={isMeasurement}
+          onFocus={() => onFocusBlock(block.id)}
+          onUpdate={(next) => onUpdateBlock(next)}
+        />
+      );
+    }
+
+    case 'list-items': {
+      const entries = block.kind === 'tables' ? listOfTablesEntries : listOfFiguresEntries;
+      return (
+        <div
+          className="toc-block"
+          style={{ fontFamily: defaults.fontFamily }}
+          onClick={() => onFocusBlock(block.id)}
+        >
+          <div className="toc-title" style={{ borderBottomColor: defaults.accentColor }}>
+            {isMeasurement ? (
+              <span style={{ fontWeight: 700, fontSize: '12.5pt', color: defaults.headingColor }}>
+                {block.title}
+              </span>
+            ) : (
+              <input
+                className="cover-editable-input"
+                value={block.title}
+                onChange={(e) => onUpdateBlock({ ...block, title: e.target.value })}
+                style={{ fontWeight: 700, fontSize: '12.5pt', color: defaults.headingColor, flex: 1 }}
+              />
+            )}
+          </div>
+          {entries.length === 0 ? (
+            <div style={{ fontSize: '9.5pt', color: '#64748b', fontStyle: 'italic', padding: '4px 0' }}>
+              No {block.kind} found yet. Insert a {block.kind === 'tables' ? 'table' : 'figure or chart'} to auto-populate.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {entries.map((ent) => (
+                <div
+                  key={ent.blockId}
+                  className="toc-row"
+                  style={{ fontSize: '10.5pt', fontWeight: 500, color: '#1e293b', cursor: 'pointer' }}
+                  onClick={() => onJumpToBlock?.(ent.blockId)}
+                >
+                  <span>
+                    <strong>{ent.numberLabel}</strong> {ent.text}
+                  </span>
+                  {block.dotLeader && <span className="toc-dots" />}
+                  {block.showPageNumbers && (
+                    <span style={{ fontWeight: 600, color: defaults.accentColor, minWidth: 20, textAlign: 'right' }}>
+                      {ent.displayPage}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       );
     }
 

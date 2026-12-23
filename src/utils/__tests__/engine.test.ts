@@ -5,6 +5,7 @@ import { evaluateCellValidation, evaluateTable, shiftFormulaReferences } from '.
 import {
   computeHeadingNumbers,
   computePageNumberLabel,
+  computeTableAndFigureEntries,
   computeTocEntries,
   detectFreeMoveCollisions,
   getPageDimensionsMm,
@@ -41,8 +42,14 @@ import {
   swapTableCells,
 } from '../tableOps';
 import { createPureBlankPageDocument, createStandardReportDocument } from '../../data/defaultReport';
+import {
+  parseRichClipboardBlocks,
+  parseRichClipboardTable,
+  serializeTableSelectionToRichHtml,
+} from '../clipboardRichParser';
 import { buildExcelWorkbookXml } from '../exportHelpers';
 import { parsePageRange, runPreFlightChecks } from '../printHelpers';
+import { encodeCode128B } from '../code128';
 import {
   DEFAULT_TEMPLATE_CLASSES,
   addTemplateClass,
@@ -758,5 +765,66 @@ describe('Vision Table Grid Reconstruction & Free-Move Collision Detection', () 
     expect(xml).toContain('ss:Name="Budget Q42026"');
     expect(xml).toContain('ss:MergeAcross="1"');
     expect(xml).toContain('ss:StyleID="Header"');
+  });
+
+  it('serializes rich inline-styled clipboard tables and parses TSV/paragraph fallbacks in Node (HTML DOMParser tested in Playwright)', () => {
+    const tbl = createTableBlock(2, 3, { headers: ['Metric', 'Results', 'Check'] });
+    tbl.rows[0][0].bgColor = '#1e3a5f';
+    tbl.rows[0][0].color = '#ffffff';
+    tbl.rows[1][0].raw = 'Torque';
+    tbl.rows[1][1].raw = '42.5';
+    tbl.rows[1][1].bgColor = '#fef3c7';
+    tbl.rows[1][2] = { ...tbl.rows[1][2], kind: 'checkbox', checkState: 'checked' };
+    const merged = mergeTableCells(tbl, { blockId: tbl.id, startRow: 0, startCol: 1, endRow: 0, endCol: 2 });
+
+    const outHtml = serializeTableSelectionToRichHtml(
+      merged,
+      evaluateTable(merged.rows, [merged]),
+      0,
+      1,
+      0,
+      2
+    );
+    expect(outHtml).toContain('background-color:#1e3a5f');
+    expect(outHtml).toContain('colspan="2"');
+    expect(outHtml).toContain('background-color:#fef3c7');
+    expect(outHtml).toContain('✓');
+
+    // Fallback TSV table paste & plain multi-paragraph paste work without DOMParser
+    const tsvTbl = parseRichClipboardTable('', 'Item\tQty\nMotor\t5');
+    expect(tsvTbl?.rows.length).toBe(2);
+    expect(tsvTbl?.rows[1][0].raw).toBe('Motor');
+    const plainBlocks = parseRichClipboardBlocks('', 'First paragraph\n\nSecond paragraph');
+    expect(plainBlocks.length).toBe(2);
+    expect(plainBlocks.every((b) => b.type === 'paragraph')).toBe(true);
+  });
+
+  it('encodes Code 128B barcodes offline and computes auto-numbered List of Tables / Figures', () => {
+    const bc = encodeCode128B('RPT-2026-001');
+    expect(bc.bars.length).toBeGreaterThan(20);
+    expect(bc.totalModules).toBeGreaterThan(100);
+
+    const doc = createStandardReportDocument();
+    const chart = {
+      id: 'chr_1',
+      type: 'chart' as const,
+      title: 'Quarterly Revenue Chart',
+      chartKind: 'bar' as const,
+      sourceTableId: '',
+      labelCol: 0,
+      valueCols: [1],
+      heightPx: 220,
+      palette: 'corporate' as const,
+      showValues: true,
+      showLegend: true,
+      align: 'center' as const,
+    };
+    const blocks = [...doc.blocks, chart];
+    const pages = paginateBlocks(blocks, { heights: {}, tables: {} }, 900);
+    const lot = computeTableAndFigureEntries('tables', blocks, pages, doc.pageSetup.pageNumbers);
+    const lof = computeTableAndFigureEntries('figures', blocks, pages, doc.pageSetup.pageNumbers);
+    expect(lot.length).toBeGreaterThanOrEqual(1);
+    expect(lot[0].numberLabel).toBe('Table 1:');
+    expect(lof.some((e) => e.text === 'Quarterly Revenue Chart')).toBe(true);
   });
 });

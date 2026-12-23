@@ -534,6 +534,15 @@ export function exportMarkdownReport(doc: ReportDocument) {
         }
         lines.push('');
         break;
+      case 'chart':
+        lines.push(`**[CHART: ${b.title || 'Chart'} (${b.chartKind.toUpperCase()})]**`, '');
+        break;
+      case 'qr':
+        lines.push(`**[${b.mode === 'barcode' ? 'BARCODE' : 'QR CODE'}: ${b.value || doc.title}]** ${b.caption || ''}`, '');
+        break;
+      case 'list-items':
+        lines.push(`### ${b.title}`, '');
+        break;
       case 'divider':
         lines.push('---', '');
         break;
