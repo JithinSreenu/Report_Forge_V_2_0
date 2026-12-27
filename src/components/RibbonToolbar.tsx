@@ -57,7 +57,6 @@ import type {
   PageNumberPosition,
   PageOrientation,
   PageSizeKey,
-  ParagraphBlock,
   ReportDocument,
   TableBlock,
   TextAlign,
@@ -749,26 +748,129 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               className="tool-select"
               title="Line Spacing (Ctrl+1 / Ctrl+5 / Ctrl+2)"
               value={
-                activeBlock?.type === 'paragraph' && activeBlock.lineHeight
+                activeBlock &&
+                (activeBlock.type === 'paragraph' ||
+                  activeBlock.type === 'heading' ||
+                  activeBlock.type === 'textbox' ||
+                  activeBlock.type === 'callout') &&
+                activeBlock.lineHeight
                   ? activeBlock.lineHeight
                   : doc.defaults.lineHeight
               }
               onChange={(e) => {
                 const lh = Number(e.target.value);
-                if (activeBlock?.type === 'paragraph') {
-                  onUpdateActiveBlock({ ...(activeBlock as ParagraphBlock), lineHeight: lh });
+                if (
+                  activeBlock &&
+                  (activeBlock.type === 'paragraph' ||
+                    activeBlock.type === 'heading' ||
+                    activeBlock.type === 'textbox' ||
+                    activeBlock.type === 'callout')
+                ) {
+                  onUpdateActiveBlock({ ...activeBlock, lineHeight: lh });
                 } else {
                   onChangeDoc((prev) => ({ ...prev, defaults: { ...prev.defaults, lineHeight: lh } }));
                 }
               }}
-              style={{ width: 64 }}
+              style={{ width: 62 }}
             >
+              <option value={0.9}>0.9×</option>
               <option value={1.0}>1.0×</option>
               <option value={1.15}>1.15×</option>
+              <option value={1.25}>1.25×</option>
               <option value={1.45}>1.45×</option>
               <option value={1.5}>1.5×</option>
               <option value={2.0}>2.0×</option>
+              <option value={2.5}>2.5×</option>
             </select>
+
+            {activeBlock &&
+              (activeBlock.type === 'heading' ||
+                activeBlock.type === 'paragraph' ||
+                activeBlock.type === 'textbox' ||
+                activeBlock.type === 'callout') && (
+                <>
+                  <label
+                    title="Letter Spacing (px) for selected Heading / Paragraph / Box"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, color: '#475569' }}
+                  >
+                    <span>Aa↔</span>
+                    <input
+                      type="number"
+                      step={0.5}
+                      min={-2}
+                      max={16}
+                      className="tool-input"
+                      aria-label="Letter spacing px"
+                      style={{ width: 42, height: 24, padding: '0 3px', fontSize: 11 }}
+                      value={activeBlock.letterSpacingPx ?? 0}
+                      onChange={(e) =>
+                        onUpdateActiveBlock({ ...activeBlock, letterSpacingPx: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                  <label
+                    title="Space Before / Margin Top (px)"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 10.5, color: '#475569' }}
+                  >
+                    <span>↑</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={80}
+                      className="tool-input"
+                      aria-label="Margin top px"
+                      style={{ width: 38, height: 24, padding: '0 3px', fontSize: 11 }}
+                      value={activeBlock.marginTopPx ?? 0}
+                      onChange={(e) =>
+                        onUpdateActiveBlock({ ...activeBlock, marginTopPx: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                  <label
+                    title="Space After / Margin Bottom (px)"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 10.5, color: '#475569' }}
+                  >
+                    <span>↓</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={80}
+                      className="tool-input"
+                      aria-label="Margin bottom px"
+                      style={{ width: 38, height: 24, padding: '0 3px', fontSize: 11 }}
+                      value={activeBlock.marginBottomPx ?? 0}
+                      onChange={(e) =>
+                        onUpdateActiveBlock({ ...activeBlock, marginBottomPx: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                  <label
+                    title="Inner Box Padding (px)"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 10.5, color: '#475569' }}
+                  >
+                    <span>Pad</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={40}
+                      className="tool-input"
+                      aria-label="Inner padding px"
+                      style={{ width: 38, height: 24, padding: '0 3px', fontSize: 11 }}
+                      value={activeBlock.paddingTopPx ?? 0}
+                      onChange={(e) => {
+                        const p = Math.max(0, Number(e.target.value));
+                        onUpdateActiveBlock({
+                          ...activeBlock,
+                          paddingTopPx: p,
+                          paddingBottomPx: p,
+                          paddingLeftPx: p,
+                          paddingRightPx: p,
+                        });
+                      }}
+                    />
+                  </label>
+                </>
+              )}
           </div>
 
           <div className="ribbon-group">

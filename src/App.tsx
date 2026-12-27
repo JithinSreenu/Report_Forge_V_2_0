@@ -34,6 +34,7 @@ import { BatchReportModal } from './components/BatchReportModal';
 import { BlockRenderer } from './components/BlockRenderer';
 import { CommentsDrawer } from './components/CommentsDrawer';
 import { CoverDesignerModal } from './components/CoverDesignerModal';
+import { SpellCheckPanel } from './components/SpellCheckPanel';
 import { VersionHistoryModal } from './components/VersionHistoryModal';
 import { DocumentImportModal } from './components/DocumentImportModal';
 import { FormulaBar } from './components/FormulaBar';
@@ -76,6 +77,11 @@ import {
 import { detectAutoRange } from './utils/formulaCatalog';
 import { parseRichClipboardBlocks } from './utils/clipboardRichParser';
 import { runOfflineOcrDetailed } from './utils/offlineOcr';
+import {
+  applySuggestionToBlock,
+  type SpellGrammarIssue,
+  type SpellLang,
+} from './utils/spellingGrammar';
 import {
   computeHeadingNumbers,
   computePageNumberLabel,
@@ -183,6 +189,7 @@ export function App() {
   const [showCoverDesigner, setShowCoverDesigner] = useState(false);
   const [showVersionHistory, setShowVersionHistory] = useState(false);
   const [showCommentsDrawer, setShowCommentsDrawer] = useState(false);
+  const [showSpellCheck, setShowSpellCheck] = useState(false);
   const [pasteSpecialState, setPasteSpecialState] = useState<{
     blockIds: string[];
     rawHtml: string;
@@ -298,6 +305,9 @@ export function App() {
   // Sync unsaved state with Electron close guard & Browser beforeunload guard
   useEffect(() => {
     window.rfgDesktop?.setDirtyState?.(hasUnsavedChanges);
+    // In Electron, main.cjs handles close confirmation natively with destroy().
+    // Attaching beforeunload inside Electron can silently cancel close and freeze the app.
+    if (window.rfgDesktop?.isElectron) return;
     if (!hasUnsavedChanges) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -1027,7 +1037,7 @@ export function App() {
           ae instanceof HTMLTextAreaElement ||
           ae instanceof HTMLSelectElement ||
           Boolean(ae?.isContentEditable);
-        const inTableCell = Boolean(ae?.closest('td.report-cell'));
+        const inTableCell = Boolean(ae?.closest('td.report-cell, th.report-cell'));
         if (!isNativeTextField && !inTableCell) {
           if (selectedBlockIds.length > 0) {
             e.preventDefault();
@@ -1135,7 +1145,7 @@ export function App() {
         ae instanceof HTMLInputElement ||
         ae instanceof HTMLTextAreaElement ||
         Boolean(ae?.isContentEditable) ||
-        Boolean(ae?.closest('td.report-cell'));
+        Boolean(ae?.closest('td.report-cell, th.report-cell'));
       const hasInlineSelection = Boolean(window.getSelection()?.toString());
 
       if (e.altKey && !e.shiftKey && key === 'c' && activeBlockId) {
@@ -2493,6 +2503,14 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`top-btn ${showSpellCheck ? 'primary' : ''}`}
+            onClick={() => setShowSpellCheck((v) => !v)}
+            title="Spelling & Grammar Checker (US / UK English)"
+          >
+            <CheckCircle2 size={14} /> Proofing
+          </button>
+          <button
+            type="button"
             className="top-btn"
             onClick={() => setShowCommentsDrawer((v) => !v)}
             title="Toggle Non-Printing Review Comments Panel"
@@ -3120,7 +3138,11 @@ export function App() {
                   )}
 
                   {/* Page Body Content */}
-                  <div className="report-page-content">
+                  <div
+                    className="report-page-content"
+                    lang={doc.defaults.spellLang ?? 'en-US'}
+                    spellCheck
+                  >
                     {page.slices.map((slice, sIdx) => {
                       const block = doc.blocks.find((b) => b.id === slice.blockId);
                       if (!block) return null;
@@ -3631,6 +3653,56 @@ export function App() {
             })}
           </div>
         </main>
+        {showSpellCheck && (
+          <SpellCheckPanel
+            doc={doc}
+            lang={(doc.defaults.spellLang ?? 'en-US') as SpellLang}
+            onChangeLang={(nextLang) =>
+              commitDoc((prev) => ({
+                ...prev,
+                defaults: { ...prev.defaults, spellLang: nextLang },
+              }))
+            }
+            onApplyFix={(issue: SpellGrammarIssue, replacement: string) => {
+              commitDoc((prev) => ({
+                ...prev,
+                blocks: prev.blocks.map((b) =>
+                  b.id === issue.blockId ? applySuggestionToBlock(b, issue.word, replacement) : b
+                ),
+              }));
+            }}
+            onFixAll={(issuesToFix: SpellGrammarIssue[]) => {
+              commitDoc((prev) => {
+                const byBlock = new Map<string, SpellGrammarIssue[]>();
+                issuesToFix.forEach((iss) => {
+                  const arr = byBlock.get(iss.blockId) ?? [];
+                  arr.push(iss);
+                  byBlock.set(iss.blockId, arr);
+                });
+                return {
+                  ...prev,
+                  blocks: prev.blocks.map((b) => {
+                    const list = byBlock.get(b.id);
+                    if (!list) return b;
+                    let cur = b;
+                    for (const iss of list) {
+                      if (iss.suggestions[0]) {
+                        cur = applySuggestionToBlock(cur, iss.word, iss.suggestions[0]);
+                      }
+                    }
+                    return cur;
+                  }),
+                };
+              });
+            }}
+            onJumpToBlock={(blockId) => {
+              setActiveBlockId(blockId);
+              const el = document.querySelector(`[data-block-id="${blockId}"]`) as HTMLElement | null;
+              el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }}
+            onClose={() => setShowSpellCheck(false)}
+          />
+        )}
         {showCommentsDrawer && (
           <CommentsDrawer
             comments={doc.comments ?? []}

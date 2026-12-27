@@ -15,6 +15,91 @@ import {
 } from './visionTableOcr';
 
 export type OcrProgressCallback = (status: string, progressPct: number) => void;
+export type OcrProfile = 'auto' | 'table' | 'symbols' | 'handwriting';
+
+/**
+ * Normalizes common engineering, math, and Greek symbol OCR misreads into crisp Unicode symbols
+ * (Ω, π, µ, °, ±, ≤, ≥, ×, ÷, √, ∞, Δ, α, β) without corrupting normal prose words.
+ */
+export function normalizeEngineeringSymbols(raw: string): string {
+  if (!raw) return raw;
+  return raw
+    .replace(/(\d+(?:\.\d+)?)\s*(?:ohm|ohms)\b/gi, '$1 Ω')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:kohm|kohms)\b/gi, '$1 kΩ')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:mohm|mohms)\b/gi, '$1 MΩ')
+    .replace(/(\d+(?:\.\d+)?)\s*uF\b/g, '$1 µF')
+    .replace(/(\d+(?:\.\d+)?)\s*uA\b/g, '$1 µA')
+    .replace(/(\d+(?:\.\d+)?)\s*um\b/g, '$1 µm')
+    .replace(/(\d+(?:\.\d+)?)\s*uH\b/g, '$1 µH')
+    .replace(/(\d+(?:\.\d+)?)\s*uV\b/g, '$1 µV')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:deg\s*C|°\s*c|\boC\b)/gi, '$1 °C')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:deg\s*F|°\s*f|\boF\b)/gi, '$1 °F')
+    .replace(/\+\s*\/\s*-/g, '±')
+    .replace(/<=/g, '≤')
+    .replace(/>=/g, '≥')
+    .replace(/\bpi\s*(?=[*×=/+\-)\d])/gi, 'π ')
+    .replace(/([=+\-(])\s*pi\b/gi, '$1 π')
+    .replace(/\bsqrt\s*\(/gi, '√(')
+    .replace(/\bdelta\s+([A-Z])/gi, 'Δ$1')
+    .replace(/\binfinity\b/gi, '∞');
+}
+
+/**
+ * Enhances faint handwriting, pencil marks, and thin Greek glyphs via local contrast boost
+ * and subtle 3×3 morphological stroke closing/dilation (connects broken pen strokes).
+ */
+function buildHandwritingEnhancedCanvas(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return sourceCanvas;
+  ctx.drawImage(sourceCanvas, 0, 0);
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const gray = new Uint8Array(w * h);
+
+  // Convert to grayscale with local min/max stretch (makes light blue/pencil ink pop!)
+  let minL = 255;
+  let maxL = 0;
+  for (let i = 0; i < w * h; i++) {
+    const lum = Math.round(d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114);
+    gray[i] = lum;
+    if (lum < minL) minL = lum;
+    if (lum > maxL) maxL = lum;
+  }
+  const span = Math.max(20, maxL - minL);
+  const stretched = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const norm = Math.round(((gray[i] - minL) / span) * 255);
+    stretched[i] = norm < 195 ? Math.max(0, Math.round(norm * 0.65)) : 255;
+  }
+
+  // Subtle 3×3 min-filter (stroke thickening) to reconnect broken handwritten pen curves
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      let val = stretched[idx];
+      if (val > 80) {
+        const mn = Math.min(
+          stretched[idx - 1],
+          stretched[idx + 1],
+          stretched[idx - w],
+          stretched[idx + w]
+        );
+        if (mn < 140) val = Math.round((val + mn) * 0.5);
+      }
+      d[idx * 4] = val;
+      d[idx * 4 + 1] = val;
+      d[idx * 4 + 2] = val;
+      d[idx * 4 + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return out;
+}
 
 let cachedWorkerBlobUrl: string | null = null;
 let cachedEngBase64: string | null = null;
@@ -119,11 +204,12 @@ export async function runOfflineOcrDetailed(
   options: {
     enhanceContrast?: boolean;
     forceTable?: boolean;
+    profile?: OcrProfile;
     caption?: string;
     onProgress?: OcrProgressCallback;
   } = {}
 ): Promise<{ text: string; tsv: string; blocks: DocBlock[]; confidence: number }> {
-  const { enhanceContrast = true, forceTable = false, caption = '', onProgress } = options;
+  const { enhanceContrast = true, forceTable = false, profile = 'auto', caption = '', onProgress } = options;
 
   onProgress?.('Analyzing table lines & contrast (Vision)...', 8);
   activeProgressHook = onProgress;
@@ -164,16 +250,49 @@ export async function runOfflineOcrDetailed(
   }
 
   try {
-    await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, user_defined_dpi: '300' });
+    const primaryPsm =
+      profile === 'handwriting'
+        ? PSM.SINGLE_BLOCK
+        : profile === 'symbols'
+        ? PSM.AUTO
+        : PSM.AUTO;
+    await worker.setParameters({
+      tessedit_pageseg_mode: primaryPsm,
+      user_defined_dpi: '300',
+      preserve_interword_spaces: '1',
+    });
+
+    const inputToUse =
+      profile === 'handwriting' && ocrCanvas
+        ? buildHandwritingEnhancedCanvas(ocrCanvas)
+        : ocrInput;
+
     const result = await worker.recognize(
-      ocrInput,
+      inputToUse,
       {},
       { text: true, tsv: true }
     );
-    let rawText = result.data.text || '';
+    let rawText = normalizeEngineeringSymbols(result.data.text || '');
     let tsv = result.data.tsv || '';
-    const confidence = result.data.confidence ?? 0;
+    let confidence = result.data.confidence ?? 0;
     let tokens = tsv ? parseTesseractTsvToTokens(tsv) : [];
+
+    // Multi-pass voting for Handwriting & Symbols mode: compare Sparse Text pass against primary pass
+    if ((profile === 'handwriting' || profile === 'symbols') && ocrCanvas) {
+      onProgress?.(`Running multi-pass ${profile} recognition...`, 72);
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+      const altInput = profile === 'handwriting' ? ocrCanvas : buildHandwritingEnhancedCanvas(ocrCanvas);
+      const altRes = await worker.recognize(altInput, {}, { text: true, tsv: true });
+      const altTokens = altRes.data.tsv ? parseTesseractTsvToTokens(altRes.data.tsv) : [];
+      const altConf = altRes.data.confidence ?? 0;
+      if (altTokens.length > tokens.length || (altTokens.length >= tokens.length && altConf > confidence + 3)) {
+        tokens = altTokens;
+        tsv = altRes.data.tsv || tsv;
+        rawText = normalizeEngineeringSymbols(altRes.data.text || rawText);
+        confidence = altConf;
+      }
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+    }
 
     // Sparse / borderless fallback pass if default segmentation missed items
     if (!visionGrid && tokens.length < 4 && ocrCanvas) {
@@ -184,7 +303,7 @@ export async function runOfflineOcrDetailed(
       if (sparseTokens.length > tokens.length) {
         tokens = sparseTokens;
         tsv = sparseRes.data.tsv || tsv;
-        rawText = sparseRes.data.text || rawText;
+        rawText = normalizeEngineeringSymbols(sparseRes.data.text || rawText);
       }
       await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
     }
@@ -238,7 +357,7 @@ export async function runOfflineOcrDetailed(
               .join('\n')
               .trim();
             if (cleanedCell) {
-              cellOverrides[`${r}:${c}`] = cleanedCell;
+              cellOverrides[`${r}:${c}`] = normalizeEngineeringSymbols(cleanedCell);
             }
           }
           await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });

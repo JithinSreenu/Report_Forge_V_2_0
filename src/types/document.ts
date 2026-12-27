@@ -90,6 +90,8 @@ export interface ReportDefaults {
   enforceUniformTables?: boolean;
   /** Lock the constant table rule so it cannot be accidentally altered */
   uniformTableFormatLocked?: boolean;
+  /** Active spelling & grammar locale (US / UK English) */
+  spellLang?: 'en-US' | 'en-GB';
 }
 
 export interface WatermarkConfig {
@@ -245,6 +247,14 @@ export interface HeadingBlock {
   fontFamily?: string;
   fontSize?: number;
   color?: string;
+  lineHeight?: number;
+  letterSpacingPx?: number;
+  paddingTopPx?: number;
+  paddingBottomPx?: number;
+  paddingLeftPx?: number;
+  paddingRightPx?: number;
+  marginTopPx?: number;
+  marginBottomPx?: number;
   widthPx?: number | null;
   scaleFontOnResize?: boolean;
   /** True = omit automatic numbering prefix (1., 1.1) even when auto-numbering is enabled */
@@ -262,6 +272,13 @@ export interface ParagraphBlock {
   fontSize?: number;
   color?: string;
   lineHeight?: number;
+  letterSpacingPx?: number;
+  paddingTopPx?: number;
+  paddingBottomPx?: number;
+  paddingLeftPx?: number;
+  paddingRightPx?: number;
+  marginTopPx?: number;
+  marginBottomPx?: number;
   listType: 'none' | 'bullet' | 'numbered';
   indent: number;
   widthPx?: number | null;
@@ -275,11 +292,31 @@ export interface ChecklistBlock {
   items: ChecklistItem[];
 }
 
+export interface TableCaptionStyle {
+  fontSize?: number;
+  color?: string;
+  bgColor?: string;
+  align?: TextAlign;
+  bold?: boolean;
+  italic?: boolean;
+  widthPx?: number | null;
+  heightPx?: number | null;
+  paddingX?: number;
+  paddingY?: number;
+  borderStyle?: BoxBorderStyle;
+  borderColor?: string;
+}
+
 export interface TableBlock {
   id: string;
   type: 'table';
   caption: string;
+  captionStyle?: TableCaptionStyle;
   hasHeaderRow: boolean;
+  /** Explicit merged header row count (auto-detected from rowSpan on row 0 if omitted) */
+  headerRowCount?: number;
+  /** Repeat heading rows on continuation splits/pages (default true; false = heading only on first split) */
+  repeatHeaderOnSplit?: boolean;
   striped: boolean;
   showGridLines: boolean;
   colWidths: number[]; // relative percentage weights summing ~100
@@ -321,7 +358,15 @@ export interface TextBoxBlock {
   textColor: string;
   fontFamily?: string;
   fontSize?: number;
+  lineHeight?: number;
+  letterSpacingPx?: number;
   padding: number;
+  paddingTopPx?: number;
+  paddingBottomPx?: number;
+  paddingLeftPx?: number;
+  paddingRightPx?: number;
+  marginTopPx?: number;
+  marginBottomPx?: number;
   shadow?: boolean;
   lockedFixed?: boolean;
 }
@@ -332,6 +377,14 @@ export interface CalloutBlock {
   variant: 'info' | 'warning' | 'success' | 'note';
   title: string;
   html: string;
+  lineHeight?: number;
+  letterSpacingPx?: number;
+  paddingTopPx?: number;
+  paddingBottomPx?: number;
+  paddingLeftPx?: number;
+  paddingRightPx?: number;
+  marginTopPx?: number;
+  marginBottomPx?: number;
   widthPx?: number | null;
   scaleFontOnResize?: boolean;
   lockedFixed?: boolean;

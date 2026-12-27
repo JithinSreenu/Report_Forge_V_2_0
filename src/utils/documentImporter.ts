@@ -10,7 +10,7 @@ import type {
   TableBlock,
   TableCell,
 } from '../types/document';
-import { runOfflineOcrDetailed } from './offlineOcr';
+import { runOfflineOcrDetailed, type OcrProfile } from './offlineOcr';
 import { reconstructBlocksFromSpatialTokens, type SpatialToken } from './spatialTableParser';
 import { createCell, nextId } from './tableOps';
 import { analyzeAndPrepareVisionCanvas, reconstructMixedLayoutWithVisionGrid } from './visionTableOcr';
@@ -29,6 +29,7 @@ export interface ImportOptions {
   keepOriginalImage?: boolean;
   enhanceContrast?: boolean;
   ocrLanguage?: string;
+  ocrProfile?: OcrProfile;
 }
 
 export type ProgressCallback = (status: string, progressPct: number) => void;
@@ -555,6 +556,7 @@ export async function importImageWithOcr(
   const ocrRes = await runOfflineOcrDetailed(file, {
     enhanceContrast: options.enhanceContrast ?? true,
     forceTable: options.mode === 'table-preferred',
+    profile: options.ocrProfile ?? 'auto',
     onProgress,
   });
   onProgress?.('Converting layout to editable blocks...', 98);
@@ -762,6 +764,7 @@ export async function importPdfFile(
         const ocrRes = await runOfflineOcrDetailed(canvas, {
           enhanceContrast: options.enhanceContrast ?? true,
           forceTable: options.mode === 'table-preferred',
+          profile: options.ocrProfile ?? 'auto',
           onProgress: (msg, pct) => onProgress?.(`Page ${p}/${pdf.numPages}: ${msg}`, pct),
         });
         if (ocrRes.text.trim()) pageTexts.push(ocrRes.text.trim());

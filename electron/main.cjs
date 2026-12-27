@@ -5,6 +5,7 @@ const path = require('node:path');
 let mainWindow = null;
 let isDocumentDirty = false;
 let allowForceClose = false;
+let isClosingDialogOpen = false;
 
 function dispatchOpenedFile(targetWin, filePath) {
   if (!targetWin || !filePath || !fs.existsSync(filePath)) return;
@@ -59,25 +60,47 @@ function createWindow(fileToOpen) {
   const distHtml = path.join(__dirname, '..', 'dist', 'index.html');
   mainWindow.loadFile(distHtml);
 
-  mainWindow.on('close', async (e) => {
+  mainWindow.on('close', (e) => {
     if (allowForceClose || !isDocumentDirty) return;
     e.preventDefault();
-    const res = await dialog.showMessageBox(mainWindow, {
-      type: 'warning',
-      buttons: ['Save .RFG & Close', 'Discard Changes & Close', 'Cancel'],
-      defaultId: 0,
-      cancelId: 2,
-      title: 'Unsaved Changes',
-      message: 'Save changes to your report before closing ReportForge Studio?',
-      detail: 'Your document has unsaved edits. Save your .rfg file or discard changes explicitly.',
-    });
-    if (res.response === 1) {
-      allowForceClose = true;
-      isDocumentDirty = false;
-      mainWindow.close();
-    } else if (res.response === 0) {
-      mainWindow.webContents.send('rfg:save-before-close');
-    }
+    if (isClosingDialogOpen) return;
+    isClosingDialogOpen = true;
+    dialog
+      .showMessageBox(mainWindow, {
+        type: 'warning',
+        buttons: ['Save .RFG & Close', 'Discard Changes & Close', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        title: 'Unsaved Changes',
+        message: 'Save changes to your report before closing ReportForge Studio?',
+        detail: 'Your document has unsaved edits. Save your .rfg file or discard changes explicitly.',
+      })
+      .then((res) => {
+        isClosingDialogOpen = false;
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (res.response === 1) {
+          allowForceClose = true;
+          isDocumentDirty = false;
+          // destroy() bypasses any lingering renderer beforeunload/WASM workers cleanly
+          mainWindow.destroy();
+        } else if (res.response === 0) {
+          mainWindow.webContents.send('rfg:save-before-close');
+        }
+      })
+      .catch(() => {
+        isClosingDialogOpen = false;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          allowForceClose = true;
+          mainWindow.destroy();
+        }
+      });
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    isClosingDialogOpen = false;
+    allowForceClose = false;
+    isDocumentDirty = false;
   });
 
   if (fileToOpen && fs.existsSync(fileToOpen)) {
@@ -106,7 +129,10 @@ ipcMain.handle('rfg:save-file-dialog', async (_event, { defaultFileName, content
 ipcMain.on('rfg:confirm-close-now', () => {
   allowForceClose = true;
   isDocumentDirty = false;
-  mainWindow?.close();
+  isClosingDialogOpen = false;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy();
+  }
 });
 
 app.whenReady().then(() => {

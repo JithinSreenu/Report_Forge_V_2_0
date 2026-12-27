@@ -14,6 +14,7 @@ import type {
   TocBlock,
   TocEntry,
 } from '../types/document';
+import { getEffectiveHeaderRowCount } from './tableOps';
 
 export function shouldRenderHeaderFooterBand(
   physicalPage: number,
@@ -344,14 +345,16 @@ export function paginateBlocks(
         continue;
       }
 
-      // Table needs to either move to next page or split across pages row-by-row
+      // Table needs to either move to next page or split across pages row-by-row (preserving merged multi-row headings!)
       const captionH = tm.captionHeight;
-      const headerH = block.hasHeaderRow ? tm.headerHeight : 0;
-      const startRow = block.hasHeaderRow ? 1 : 0;
+      const hdrCount = getEffectiveHeaderRowCount(block);
+      const shouldRepeatHeader = block.repeatHeaderOnSplit !== false && hdrCount > 0;
+      const fullHeaderH = Array.from({ length: hdrCount }, (_, hi) => tm.rowHeights[hi] ?? 32).reduce((a, b) => a + b, 0);
+      const startRow = hdrCount;
 
       // If not even header + 1 body row fits on current page, push start of table to new page
       const firstRowH = tm.rowHeights[startRow] ?? 32;
-      if (currentPage().slices.length > 0 && currentUsed + captionH + headerH + firstRowH > getCurMaxH()) {
+      if (currentPage().slices.length > 0 && currentUsed + captionH + fullHeaderH + firstRowH > getCurMaxH()) {
         startNewPage();
       }
 
@@ -359,7 +362,7 @@ export function paginateBlocks(
       let isFirstSlice = true;
 
       if (block.rows.length <= startRow) {
-        // Table only has header row
+        // Table only has header row(s)
         currentPage().slices.push({ blockId: block.id });
         currentUsed += totalMeasured + BLOCK_GAP_PX;
         continue;
@@ -367,7 +370,8 @@ export function paginateBlocks(
 
       while (r < block.rows.length) {
         const sliceMaxH = getCurMaxH();
-        const overhead = (isFirstSlice ? captionH : 0) + headerH + 8;
+        const sliceHeaderH = isFirstSlice ? fullHeaderH : shouldRepeatHeader ? fullHeaderH : 0;
+        const overhead = (isFirstSlice ? captionH : 0) + sliceHeaderH + 8;
         let usedInSlice = overhead;
         const sliceStart = r;
 
@@ -393,9 +397,9 @@ export function paginateBlocks(
 
         currentPage().slices.push({
           blockId: block.id,
-          tableRowStart: sliceStart,
+          tableRowStart: isFirstSlice ? 0 : sliceStart,
           tableRowEnd: r,
-          repeatTableHeader: block.hasHeaderRow,
+          repeatTableHeader: !isFirstSlice && shouldRepeatHeader,
         });
         currentUsed += usedInSlice + BLOCK_GAP_PX;
         isFirstSlice = false;

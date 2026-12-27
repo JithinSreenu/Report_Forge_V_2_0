@@ -18,6 +18,12 @@ import {
   shouldRenderHeaderFooterBand,
 } from '../paginationEngine';
 import { buildTableFromVisionGrid, cluster1DLines, reconstructMixedLayoutWithVisionGrid } from '../visionTableOcr';
+import { normalizeEngineeringSymbols } from '../offlineOcr';
+import {
+  applySuggestionToBlock,
+  scanDocumentSpellingAndGrammar,
+  scanTextForIssues,
+} from '../spellingGrammar';
 import { instantiateBatchDocument } from '../batchGenerator';
 import {
   parseClipboardTableData,
@@ -31,6 +37,7 @@ import {
   deleteTableRow,
   fillDownTableColumn,
   findNextVisibleCell,
+  getEffectiveHeaderRowCount,
   insertTableColumn,
   insertTableRow,
   mergeTableCells,
@@ -826,5 +833,94 @@ describe('Vision Table Grid Reconstruction & Free-Move Collision Detection', () 
     expect(lot.length).toBeGreaterThanOrEqual(1);
     expect(lot[0].numberLabel).toBe('Table 1:');
     expect(lof.some((e) => e.text === 'Quarterly Revenue Chart')).toBe(true);
+  });
+});
+
+describe('Merged-Header Table Split, Spelling/Grammar Engine & Engineering Symbol OCR', () => {
+  it('preserves multi-row merged headers and alignment on split, and supports omitting repeat heading', () => {
+    let tbl = createTableBlock(5, 4, {
+      headers: ['Parameter', 'Limits', '', 'Result'],
+    });
+    // Row 0-1 form a 2-row merged header: A1:A2 (rowSpan 2), B1:C1 (colSpan 2), D1:D2 (rowSpan 2)
+    tbl.rows[1][0].raw = '';
+    tbl.rows[1][1].raw = 'Min';
+    tbl.rows[1][2].raw = 'Max';
+    tbl.rows[1][3].raw = '';
+    tbl.rows[2] = [createCell({ raw: 'Voltage' }), createCell({ raw: '220' }), createCell({ raw: '240' }), createCell({ raw: '230' })];
+    tbl.rows[3] = [createCell({ raw: 'Current' }), createCell({ raw: '1' }), createCell({ raw: '5' }), createCell({ raw: '3.2' })];
+    tbl.rows[4] = [createCell({ raw: 'Power' }), createCell({ raw: '220' }), createCell({ raw: '1200' }), createCell({ raw: '736' })];
+
+    tbl = mergeTableCells(tbl, { blockId: tbl.id, startRow: 0, startCol: 0, endRow: 1, endCol: 0 });
+    tbl = mergeTableCells(tbl, { blockId: tbl.id, startRow: 0, startCol: 1, endRow: 0, endCol: 2 });
+    tbl = mergeTableCells(tbl, { blockId: tbl.id, startRow: 0, startCol: 3, endRow: 1, endCol: 3 });
+
+    expect(getEffectiveHeaderRowCount(tbl)).toBe(2);
+
+    // Split WITH repeated merged header
+    const resRepeat = splitTableBlockIntoTwo(tbl, 3, { repeatHeader: true });
+    expect(resRepeat).not.toBeNull();
+    const [topRepeat, botRepeat] = resRepeat!;
+    expect(topRepeat.rows.length).toBe(3); // rows 0,1,2
+    expect(botRepeat.rows.length).toBe(4); // repeated header rows 0,1 + body rows 3,4
+    expect(topRepeat.rows[0][0].rowSpan).toBe(2);
+    expect(topRepeat.rows[0][1].colSpan).toBe(2);
+    expect(botRepeat.rows[0][0].rowSpan).toBe(2);
+    expect(botRepeat.rows[1][0].mergedInto).toEqual({ r: 0, c: 0 });
+    expect(botRepeat.rows[0][1].colSpan).toBe(2);
+    expect(botRepeat.rows[0][2].mergedInto).toEqual({ r: 0, c: 1 });
+    expect(botRepeat.rows[2][0].raw).toBe('Current');
+
+    // Split WITHOUT repeated header (heading only on first split)
+    const resOnce = splitTableBlockIntoTwo(tbl, 3, { repeatHeader: false });
+    expect(resOnce).not.toBeNull();
+    const [topOnce, botNoHdr] = resOnce!;
+    expect(topOnce.rows.length).toBe(3);
+    expect(botNoHdr.hasHeaderRow).toBe(false);
+    expect(botNoHdr.rows.length).toBe(2); // body rows 3,4 only
+    expect(botNoHdr.rows[0][0].raw).toBe('Current');
+    expect(botNoHdr.rows[1][0].raw).toBe('Power');
+  });
+
+  it('detects typos, grammar mistakes, and US vs UK English variants', () => {
+    const sample = 'Teh colour of the the sensor shows a apple reading. seperate values.';
+    const usIssues = scanTextForIssues(sample, 'b1', 'en-US', new Set());
+    expect(usIssues.some((i) => i.word.toLowerCase() === 'teh' && i.suggestions.includes('The'))).toBe(true);
+    expect(usIssues.some((i) => i.word.toLowerCase() === 'colour' && i.kind === 'variant' && i.suggestions[0] === 'color')).toBe(true);
+    expect(usIssues.some((i) => i.kind === 'grammar' && i.message.toLowerCase().includes('repeated'))).toBe(true);
+    expect(usIssues.some((i) => i.kind === 'grammar' && i.suggestions.includes('an apple'))).toBe(true);
+    expect(usIssues.some((i) => i.word.toLowerCase() === 'seperate')).toBe(true);
+
+    const ukIssues = scanTextForIssues('Verify color and analyze optimize results.', 'b2', 'en-GB', new Set());
+    expect(ukIssues.some((i) => i.word === 'color' && i.suggestions[0] === 'colour')).toBe(true);
+    expect(ukIssues.some((i) => i.word === 'analyze' && i.suggestions[0] === 'analyse')).toBe(true);
+
+    const doc = createStandardReportDocument();
+    doc.blocks.push({
+      id: 'spell_test_p',
+      type: 'paragraph',
+      html: 'Check teh colour value.',
+      align: 'left',
+      listType: 'none',
+      indent: 0,
+    });
+    const docIssues = scanDocumentSpellingAndGrammar(doc, 'en-US', new Set());
+    const tehIssue = docIssues.find((i) => i.blockId === 'spell_test_p' && i.word === 'teh');
+    expect(tehIssue).toBeDefined();
+    const fixedBlock = applySuggestionToBlock(
+      doc.blocks[doc.blocks.length - 1],
+      tehIssue!.word,
+      tehIssue!.suggestions[0]
+    );
+    expect(fixedBlock.type === 'paragraph' && fixedBlock.html).toContain('the');
+  });
+
+  it('normalizes engineering & mathematical symbols for offline OCR', () => {
+    expect(normalizeEngineeringSymbols('R = 100 ohm, R2 = 4.7 kohm, C = 10 uF')).toBe(
+      'R = 100 Ω, R2 = 4.7 kΩ, C = 10 µF'
+    );
+    expect(normalizeEngineeringSymbols('Temp: 25 degC +/- 2 degC')).toBe('Temp: 25 °C ± 2 °C');
+    expect(normalizeEngineeringSymbols('Val <= 10 and >= 2, pi * sqrt(4)')).toBe(
+      'Val ≤ 10 and ≥ 2, π * √(4)'
+    );
   });
 });

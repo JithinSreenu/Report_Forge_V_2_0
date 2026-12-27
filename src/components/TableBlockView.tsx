@@ -13,6 +13,7 @@ import {
   deleteTableRow,
   fillDownTableColumn,
   findNextVisibleCell,
+  getEffectiveHeaderRowCount,
   insertTableColumn,
   insertTableRow,
   insertTableRowAtExactFirst,
@@ -25,6 +26,10 @@ import {
   swapTableCells,
   type CellRangeSelection,
 } from '../utils/tableOps';
+
+// Module-level fallback clipboard so cell Copy/Cut/Paste works reliably across ALL tables & file:// mode
+let internalCellClipboard: TableCell[][] | null = null;
+let lastInternalClipboardTsv = '';
 import { TriCheckbox } from './TriCheckbox';
 
 export interface ActiveCellSelection {
@@ -155,21 +160,26 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
     return filterFormulaCatalog(draftValue);
   }, [draftValue, editingCoord]);
 
+  const headerRowCount = useMemo(() => getEffectiveHeaderRowCount(block), [block]);
+
   const visibleRowIndices: number[] = useMemo(() => {
     if (!isSliced) {
       return block.rows.map((_, idx) => idx);
     }
     const indices: number[] = [];
-    if (repeatHeader && block.hasHeaderRow && block.rows.length > 0 && rowStart! > 0) {
-      indices.push(0);
+    const wantRepeat = repeatHeader && block.repeatHeaderOnSplit !== false && headerRowCount > 0 && rowStart! >= headerRowCount;
+    if (wantRepeat) {
+      for (let h = 0; h < headerRowCount && h < block.rows.length; h++) {
+        indices.push(h);
+      }
     }
     for (let r = rowStart!; r < rowEnd!; r++) {
-      if (r >= 0 && r < block.rows.length) indices.push(r);
+      if (r >= 0 && r < block.rows.length && !indices.includes(r)) indices.push(r);
     }
     return indices;
-  }, [block.hasHeaderRow, block.rows, isSliced, repeatHeader, rowEnd, rowStart]);
+  }, [block.repeatHeaderOnSplit, block.rows, headerRowCount, isSliced, repeatHeader, rowEnd, rowStart]);
 
-  const showCaption = !isSliced || rowStart === 0 || (block.hasHeaderRow && rowStart === 1);
+  const showCaption = !isSliced || rowStart === 0 || (headerRowCount > 0 && rowStart === headerRowCount);
 
   const normalizedSelection = useMemo(() => {
     if (!selectedRange || selectedRange.blockId !== block.id) return null;
@@ -425,6 +435,28 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
     const cMin = normalizedSelection ? normalizedSelection.cMin : fallbackC;
     const cMax = normalizedSelection ? normalizedSelection.cMax : fallbackC;
 
+    // Populate module-level internal clipboard (preserves exact styles, formulas, checkboxes, validation rules!)
+    internalCellClipboard = [];
+    for (let rr = rMin; rr <= rMax; rr++) {
+      const copiedRow: TableCell[] = [];
+      for (let cc = cMin; cc <= cMax; cc++) {
+        const src = block.rows[rr]?.[cc];
+        if (!src) continue;
+        copiedRow.push(
+          src.mergedInto
+            ? {
+                ...src,
+                mergedInto: {
+                  r: Math.max(0, src.mergedInto.r - rMin),
+                  c: Math.max(0, src.mergedInto.c - cMin),
+                },
+              }
+            : { ...src }
+        );
+      }
+      internalCellClipboard.push(copiedRow);
+    }
+
     const tsv = block.rows
       .slice(rMin, rMax + 1)
       .map((rowSlice, rOff) =>
@@ -434,6 +466,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
           .join('\t')
       )
       .join('\n');
+    lastInternalClipboardTsv = tsv;
 
     const htmlTable = serializeTableSelectionToRichHtml(block, evaluated, rMin, rMax, cMin, cMax);
 
@@ -448,6 +481,55 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
     } else {
       navigator.clipboard?.writeText(tsv).catch(() => {});
     }
+  };
+
+  const cutSelectionToClipboard = (fallbackR: number, fallbackC: number) => {
+    copySelectionToClipboard(fallbackR, fallbackC);
+    clearSelectedCells(fallbackR, fallbackC);
+  };
+
+  const pasteInternalCellsAt = (targetR: number, targetC: number) => {
+    if (!internalCellClipboard || internalCellClipboard.length === 0) return false;
+    const srcRows = internalCellClipboard;
+    const srcCols = Math.max(...srcRows.map((r) => r.length));
+    const neededRows = targetR + srcRows.length;
+    const neededCols = targetC + srcCols;
+    let nextRows = block.rows.map((r) => [...r]);
+    const colCountCurr = nextRows[0]?.length ?? 1;
+    if (neededCols > colCountCurr) {
+      nextRows = nextRows.map((r) => [
+        ...r,
+        ...Array.from({ length: neededCols - colCountCurr }, () => createCell()),
+      ]);
+    }
+    while (nextRows.length < neededRows) {
+      nextRows.push(Array.from({ length: Math.max(colCountCurr, neededCols) }, () => createCell()));
+    }
+    srcRows.forEach((pRow, rOff) => {
+      pRow.forEach((pCell, cOff) => {
+        const rr = targetR + rOff;
+        const cc = targetC + cOff;
+        if (pCell.mergedInto) {
+          nextRows[rr][cc] = {
+            ...pCell,
+            id: nextRows[rr][cc]?.id || createCell().id,
+            mergedInto: { r: targetR + pCell.mergedInto.r, c: targetC + pCell.mergedInto.c },
+          };
+        } else {
+          nextRows[rr][cc] = {
+            ...pCell,
+            id: nextRows[rr][cc]?.id || createCell().id,
+          };
+        }
+      });
+    });
+    const finalCols = nextRows[0]?.length ?? 1;
+    const nextWidths =
+      finalCols === block.colWidths.length
+        ? block.colWidths
+        : Array.from({ length: finalCols }, () => Number((100 / finalCols).toFixed(2)));
+    onUpdateBlock({ ...block, colWidths: nextWidths, rows: nextRows });
+    return true;
   };
 
   const startTableResize = (
@@ -574,27 +656,190 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         <div
           className={`report-table-caption ${!block.caption.trim() ? 'no-print' : ''}`}
           data-table-caption
-          style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
         >
           {isMeasurement ? (
-            block.caption ? <span>{block.caption}</span> : <span style={{ display: 'inline-block', height: 18 }} />
+            block.caption ? (
+              <div
+                style={{
+                  fontWeight: block.captionStyle?.bold !== false ? 600 : 400,
+                  fontStyle: block.captionStyle?.italic ? 'italic' : 'normal',
+                  fontSize: `${block.captionStyle?.fontSize ?? 9.5}pt`,
+                  color: block.captionStyle?.color || '#334155',
+                  backgroundColor: block.captionStyle?.bgColor || 'transparent',
+                  textAlign: block.captionStyle?.align || 'left',
+                  padding: `${block.captionStyle?.paddingY ?? 2}px ${block.captionStyle?.paddingX ?? 4}px`,
+                  width: block.captionStyle?.widthPx ? `${block.captionStyle.widthPx}px` : '100%',
+                  minHeight: block.captionStyle?.heightPx ? `${block.captionStyle.heightPx}px` : undefined,
+                  border:
+                    block.captionStyle?.borderStyle && block.captionStyle.borderStyle !== 'none'
+                      ? `1px ${block.captionStyle.borderStyle} ${block.captionStyle.borderColor || '#94a3b8'}`
+                      : undefined,
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {block.caption}
+              </div>
+            ) : (
+              <span style={{ display: 'inline-block', height: 18 }} />
+            )
           ) : (
             <>
-              <input
-                type="text"
-                value={block.caption}
-                placeholder="Optional table caption (click to add)..."
-                onChange={(e) => onUpdateBlock({ ...block, caption: e.target.value })}
-                className={`cover-editable-input ${!block.caption.trim() ? 'no-print' : ''}`}
-                style={{
-                  fontWeight: 600,
-                  fontSize: '9.5pt',
-                  color: '#334155',
-                  padding: '1px 4px',
-                  flex: 1,
-                  minWidth: 160,
-                }}
-              />
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, flexWrap: 'wrap' }}>
+                <textarea
+                  rows={1}
+                  value={block.caption}
+                  placeholder="Optional table caption (drag bottom-right corner to resize H/V)..."
+                  onChange={(e) => onUpdateBlock({ ...block, caption: e.target.value })}
+                  onMouseUp={(e) => {
+                    const el = e.currentTarget;
+                    const w = Math.round(el.offsetWidth);
+                    const h = Math.round(el.offsetHeight);
+                    if (
+                      (block.captionStyle?.widthPx ?? null) !== w ||
+                      (block.captionStyle?.heightPx ?? null) !== h
+                    ) {
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: { ...block.captionStyle, widthPx: w, heightPx: h },
+                      });
+                    }
+                  }}
+                  className={`cover-editable-input ${!block.caption.trim() ? 'no-print' : ''}`}
+                  style={{
+                    fontWeight: block.captionStyle?.bold !== false ? 600 : 400,
+                    fontStyle: block.captionStyle?.italic ? 'italic' : 'normal',
+                    fontSize: `${block.captionStyle?.fontSize ?? 9.5}pt`,
+                    color: block.captionStyle?.color || '#334155',
+                    backgroundColor: block.captionStyle?.bgColor || 'transparent',
+                    textAlign: block.captionStyle?.align || 'left',
+                    padding: `${block.captionStyle?.paddingY ?? 2}px ${block.captionStyle?.paddingX ?? 4}px`,
+                    width: block.captionStyle?.widthPx ? `${block.captionStyle.widthPx}px` : '100%',
+                    height: block.captionStyle?.heightPx ? `${block.captionStyle.heightPx}px` : undefined,
+                    maxWidth: '100%',
+                    minWidth: 140,
+                    minHeight: 24,
+                    resize: isBlockSelected ? 'both' : 'none',
+                    border:
+                      block.captionStyle?.borderStyle && block.captionStyle.borderStyle !== 'none'
+                        ? `1px ${block.captionStyle.borderStyle} ${block.captionStyle.borderColor || '#94a3b8'}`
+                        : isBlockSelected
+                        ? '1px dashed #cbd5e1'
+                        : undefined,
+                    flex: block.captionStyle?.widthPx ? '0 0 auto' : 1,
+                    boxSizing: 'border-box',
+                  }}
+                />
+              </div>
+              {isBlockSelected && (
+                <div
+                  className="no-print"
+                  style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', fontSize: 10.5 }}
+                >
+                  <input
+                    type="number"
+                    min={7}
+                    max={28}
+                    step={0.5}
+                    title="Caption Font Size (pt)"
+                    className="tool-input"
+                    style={{ width: 46, height: 21, fontSize: 10.5 }}
+                    value={block.captionStyle?.fontSize ?? 9.5}
+                    onChange={(e) =>
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: { ...block.captionStyle, fontSize: Number(e.target.value) || 9.5 },
+                      })
+                    }
+                  />
+                  <input
+                    type="color"
+                    title="Caption Text Color"
+                    style={{ width: 22, height: 21, padding: 0, border: '1px solid #cbd5e1' }}
+                    value={block.captionStyle?.color || '#334155'}
+                    onChange={(e) =>
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: { ...block.captionStyle, color: e.target.value },
+                      })
+                    }
+                  />
+                  <input
+                    type="color"
+                    title="Caption Background Fill"
+                    style={{ width: 22, height: 21, padding: 0, border: '1px solid #cbd5e1' }}
+                    value={block.captionStyle?.bgColor || '#ffffff'}
+                    onChange={(e) =>
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: { ...block.captionStyle, bgColor: e.target.value },
+                      })
+                    }
+                  />
+                  <select
+                    title="Caption Alignment"
+                    className="tool-select"
+                    style={{ height: 21, fontSize: 10.5 }}
+                    value={block.captionStyle?.align || 'left'}
+                    onChange={(e) =>
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: { ...block.captionStyle, align: e.target.value as 'left' | 'center' | 'right' },
+                      })
+                    }
+                  >
+                    <option value="left">Cap L</option>
+                    <option value="center">Cap C</option>
+                    <option value="right">Cap R</option>
+                  </select>
+                  <select
+                    title="Caption Border Style"
+                    className="tool-select"
+                    style={{ height: 21, fontSize: 10.5 }}
+                    value={block.captionStyle?.borderStyle || 'none'}
+                    onChange={(e) =>
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: {
+                          ...block.captionStyle,
+                          borderStyle: e.target.value as 'none' | 'solid' | 'dashed' | 'dotted' | 'double',
+                        },
+                      })
+                    }
+                  >
+                    <option value="none">No Bdr</option>
+                    <option value="solid">Solid</option>
+                    <option value="dashed">Dashed</option>
+                    <option value="dotted">Dotted</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Reset Caption Size"
+                    style={{ height: 21, fontSize: 10, padding: '0 4px' }}
+                    onClick={() =>
+                      onUpdateBlock({
+                        ...block,
+                        captionStyle: { ...block.captionStyle, widthPx: null, heightPx: null },
+                      })
+                    }
+                  >
+                    Reset Cap
+                  </button>
+                  <label
+                    className="no-print"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, cursor: 'pointer', color: '#334155' }}
+                    title="Repeat merged heading row(s) on continuation split pages (uncheck = heading only on first split)"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={block.repeatHeaderOnSplit !== false}
+                      onChange={(e) => onUpdateBlock({ ...block, repeatHeaderOnSplit: e.target.checked })}
+                    />
+                    Repeat Hdr
+                  </label>
+                </div>
+              )}
               {isBlockSelected && (
                 <>
                   <label
@@ -740,7 +985,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         <table
           ref={tableRef}
           className={`report-table ${isUniformEnforced || block.showGridLines ? 'grid-lines' : ''}`}
-          style={{ width: '100%' }}
+          style={{ width: '100%', tableLayout: 'fixed' }}
         >
         <colgroup>
           {Array.from({ length: colCount }, (_, c) => (
@@ -757,7 +1002,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         <tbody>
           {visibleRowIndices.map((rIdx) => {
             const row = block.rows[rIdx];
-            const isHeader = (isUniformEnforced || block.hasHeaderRow) && rIdx === 0;
+            const isHeader = (isUniformEnforced || block.hasHeaderRow) && rIdx < Math.max(1, headerRowCount);
             const isEvenStriped = !isHeader && (isUniformEnforced || block.striped) && rIdx % 2 === 0;
             const customRowHeight = block.rowHeights?.[rIdx] ?? null;
 
@@ -853,6 +1098,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                       colSpan={spanCols > 1 ? spanCols : undefined}
                       rowSpan={spanRows > 1 ? spanRows : undefined}
                       className={[
+                        'report-cell',
                         isCellSelected ? 'selected-cell' : '',
                         isInSelectedRange ? 'range-selected-cell' : '',
                         isInDragRange ? 'formula-drag-cell' : '',
@@ -979,8 +1225,23 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                         if (isMeasurement || isEditing) return;
                         const html = e.clipboardData?.getData('text/html') || '';
                         const text = e.clipboardData?.getData('text/plain') || '';
+                        if (
+                          internalCellClipboard &&
+                          internalCellClipboard.length > 0 &&
+                          ((!html && !text) || text === lastInternalClipboardTsv)
+                        ) {
+                          e.preventDefault();
+                          pasteInternalCellsAt(rIdx, cIdx);
+                          return;
+                        }
                         const parsedTbl = parseRichClipboardTable(html, text);
-                        if (!parsedTbl || parsedTbl.rows.length === 0) return;
+                        if (!parsedTbl || parsedTbl.rows.length === 0) {
+                          if (internalCellClipboard && internalCellClipboard.length > 0) {
+                            e.preventDefault();
+                            pasteInternalCellsAt(rIdx, cIdx);
+                          }
+                          return;
+                        }
 
                         if (parsedTbl.rows.length === 1 && parsedTbl.rows[0].length === 1 && cell.kind === 'text') {
                           e.preventDefault();
@@ -1160,7 +1421,12 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                           if (t) selectAndFocusCell(t.row, t.col);
                         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
                           e.preventDefault();
+                          e.stopPropagation();
                           copySelectionToClipboard(rIdx, cIdx);
+                        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          cutSelectionToClipboard(rIdx, cIdx);
                         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
                           e.preventDefault();
                           const rangeToFill =
@@ -1473,6 +1739,38 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
           >
             + Insert Row Above
           </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              copySelectionToClipboard(contextMenu.row, contextMenu.col);
+              setContextMenu(null);
+            }}
+          >
+            Copy Cell / Range (Ctrl+C)
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              cutSelectionToClipboard(contextMenu.row, contextMenu.col);
+              setContextMenu(null);
+            }}
+          >
+            Cut Cell / Range (Ctrl+X)
+          </button>
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            disabled={!internalCellClipboard}
+            onClick={() => {
+              pasteInternalCellsAt(contextMenu.row, contextMenu.col);
+              setContextMenu(null);
+            }}
+          >
+            Paste Cells Here (Ctrl+V)
+          </button>
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
           <button
             className="tool-btn"
             style={{ justifyContent: 'flex-start' }}

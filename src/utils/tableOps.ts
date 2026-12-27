@@ -648,34 +648,76 @@ export function moveTableColumn(
 }
 
 /**
- * Splits a multi-row TableBlock at an explicit row boundary into two independent TableBlocks
- * so both halves can be styled and moved completely independently across pages.
+ * Returns the number of rows belonging to the table header (respects explicit headerRowCount
+ * and automatically expands to include any merged rowSpan starting inside row 0 / header rows).
+ */
+export function getEffectiveHeaderRowCount(table: TableBlock): number {
+  if (!table.hasHeaderRow || table.rows.length === 0) return 0;
+  let end = Math.max(1, Math.min(table.rows.length, table.headerRowCount ?? 1));
+  for (let r = 0; r < end && r < table.rows.length; r++) {
+    for (const cell of table.rows[r]) {
+      if (cell.rowSpan && cell.rowSpan > 1) {
+        end = Math.min(table.rows.length, Math.max(end, r + cell.rowSpan));
+      }
+    }
+  }
+  return end;
+}
+
+/**
+ * Splits a multi-row TableBlock at a merge-safe row boundary into two independent TableBlocks
+ * preserving colSpan, rowSpan, mergedInto references, colWidths, and multi-row merged headings.
  */
 export function splitTableBlockIntoTwo(
   table: TableBlock,
-  splitAtRowIndex: number
+  splitAtRowIndex: number,
+  options?: { repeatHeader?: boolean }
 ): [TableBlock, TableBlock] | null {
-  const minDataRow = table.hasHeaderRow ? 2 : 1;
-  if (splitAtRowIndex < minDataRow || splitAtRowIndex >= table.rows.length) {
-    return null;
+  const hdrCount = getEffectiveHeaderRowCount(table);
+  const repeatHeader = options?.repeatHeader ?? table.repeatHeaderOnSplit !== false;
+  const minDataRow = hdrCount + 1;
+  if (table.rows.length <= minDataRow) return null;
+
+  // Snap split point cleanly past any rowSpan crossing it
+  let safeSplit = Math.max(minDataRow, Math.min(table.rows.length - 1, splitAtRowIndex));
+  let expanded = true;
+  while (expanded && safeSplit < table.rows.length) {
+    expanded = false;
+    for (let r = 0; r < safeSplit; r++) {
+      for (const cell of table.rows[r]) {
+        const rs = cell.rowSpan ?? 1;
+        if (rs > 1 && r + rs > safeSplit) {
+          safeSplit = Math.min(table.rows.length, r + rs);
+          expanded = true;
+        }
+      }
+    }
   }
+  if (safeSplit >= table.rows.length) return null;
 
-  const cloneCellWithFreshId = (c: TableCell): TableCell => ({
-    ...c,
-    id: nextId('cell'),
-    mergedInto: undefined,
-    rowSpan: c.rowSpan && c.rowSpan > 1 ? 1 : c.rowSpan,
-  });
+  const cloneSliceRows = (sliceRows: TableCell[][], rowOffsetInSource: number, rowShiftInDest: number): TableCell[][] =>
+    sliceRows.map((row) =>
+      row.map((cell) => {
+        if (cell.mergedInto) {
+          const newR = cell.mergedInto.r - rowOffsetInSource + rowShiftInDest;
+          if (newR >= 0) {
+            return { ...cell, id: nextId('cell'), mergedInto: { r: newR, c: cell.mergedInto.c } };
+          }
+          return { ...cell, id: nextId('cell'), mergedInto: undefined };
+        }
+        return { ...cell, id: nextId('cell') };
+      })
+    );
 
-  const topRows = table.rows.slice(0, splitAtRowIndex);
-  const tailBodyRows = table.rows.slice(splitAtRowIndex).map((r) => r.map(cloneCellWithFreshId));
-  const bottomRows = table.hasHeaderRow
-    ? [table.rows[0].map(cloneCellWithFreshId), ...tailBodyRows]
-    : tailBodyRows;
+  const topRows = cloneSliceRows(table.rows.slice(0, safeSplit), 0, 0);
+  const headerSlice = repeatHeader && hdrCount > 0 ? cloneSliceRows(table.rows.slice(0, hdrCount), 0, 0) : [];
+  const tailBodyRows = cloneSliceRows(table.rows.slice(safeSplit), safeSplit, headerSlice.length);
+  const bottomRows = [...headerSlice, ...tailBodyRows];
 
   const part1: TableBlock = {
     ...table,
     splitPartOffsets: undefined,
+    headerRowCount: hdrCount > 1 ? hdrCount : table.headerRowCount,
     rows: topRows,
   };
 
@@ -683,10 +725,13 @@ export function splitTableBlockIntoTwo(
     ...table,
     id: nextId('tbl'),
     caption: table.caption ? `${table.caption} (Cont.)` : '',
+    hasHeaderRow: repeatHeader ? table.hasHeaderRow : false,
+    headerRowCount: repeatHeader && hdrCount > 1 ? hdrCount : undefined,
+    repeatHeaderOnSplit: repeatHeader,
     splitPartOffsets: undefined,
-    freePosition: Boolean(table.splitPartOffsets?.[splitAtRowIndex]),
-    offsetX: table.splitPartOffsets?.[splitAtRowIndex]?.x ?? 0,
-    offsetY: table.splitPartOffsets?.[splitAtRowIndex]?.y ?? 0,
+    freePosition: Boolean(table.splitPartOffsets?.[safeSplit]),
+    offsetX: table.splitPartOffsets?.[safeSplit]?.x ?? 0,
+    offsetY: table.splitPartOffsets?.[safeSplit]?.y ?? 0,
     rows: bottomRows,
   };
 

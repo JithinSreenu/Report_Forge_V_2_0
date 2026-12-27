@@ -37,6 +37,7 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
     keepOriginalImage: false,
     enhanceContrast: true,
     ocrLanguage: 'eng',
+    ocrProfile: 'auto',
   });
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
@@ -218,6 +219,7 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
       const ocrRes = await runOfflineOcrDetailed(targetCanvas, {
         enhanceContrast: options.enhanceContrast ?? true,
         forceTable: options.mode === 'table-preferred',
+        profile: options.ocrProfile ?? 'auto',
         onProgress: (msg, pct) => {
           setStatusText(msg);
           setProgressPct(pct);
@@ -360,6 +362,20 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
                 <option value="auto">Auto-Detect Tables, Headings &amp; Lists</option>
                 <option value="table-preferred">Exact Table Grid Reconstruction</option>
                 <option value="paragraphs-only">Plain Paragraphs Only</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>OCR Engine:</span>
+              <select
+                className="tool-select"
+                value={options.ocrProfile ?? 'auto'}
+                onChange={(e) => setOptions({ ...options, ocrProfile: e.target.value as ImportOptions['ocrProfile'] })}
+              >
+                <option value="auto">Auto / Mixed Printed</option>
+                <option value="table">Precision Table Grid</option>
+                <option value="symbols">Symbols &amp; Math (Ω π µ ° ± ≤ ≥)</option>
+                <option value="handwriting">Handwriting / Faint Ink (Multi-Pass)</option>
               </select>
             </div>
 

@@ -229,7 +229,12 @@ export const TextBoxBlockView: React.FC<TextBoxBlockViewProps> = ({
           borderRadius: `${block.borderRadius}px`,
           backgroundColor: block.bgColor,
           color: block.textColor,
-          padding: `${block.padding}px`,
+          padding:
+            block.paddingTopPx !== undefined || block.paddingBottomPx !== undefined || block.paddingLeftPx !== undefined || block.paddingRightPx !== undefined
+              ? `${block.paddingTopPx ?? block.padding}px ${block.paddingRightPx ?? block.padding}px ${block.paddingBottomPx ?? block.padding}px ${block.paddingLeftPx ?? block.padding}px`
+              : `${block.padding}px`,
+          marginTop: block.marginTopPx ?? undefined,
+          marginBottom: block.marginBottomPx ?? undefined,
           boxShadow: block.shadow ? '0 4px 14px rgba(15, 23, 42, 0.14)' : undefined,
           transform:
             block.freePosition && (block.offsetX || block.offsetY)
@@ -262,7 +267,8 @@ export const TextBoxBlockView: React.FC<TextBoxBlockViewProps> = ({
             fontSize: `${block.fontSize ?? defaults.baseFontSize}pt`,
             color: block.textColor,
             textAlign: block.align,
-            lineHeight: defaults.lineHeight,
+            lineHeight: block.lineHeight ?? defaults.lineHeight,
+            letterSpacing: block.letterSpacingPx ? `${block.letterSpacingPx}px` : undefined,
             minHeight: '1.5em',
           }}
         />

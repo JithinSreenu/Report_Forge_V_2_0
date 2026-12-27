@@ -306,8 +306,12 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
             justifyContent:
               block.align === 'center' ? 'center' : block.align === 'right' ? 'flex-end' : 'flex-start',
             borderBottom: block.level === 1 ? `1.5px solid ${defaults.accentColor}33` : undefined,
-            paddingBottom: block.level === 1 ? 4 : 0,
-            marginTop: block.level === 1 ? 8 : 4,
+            paddingTop: block.paddingTopPx ?? 0,
+            paddingBottom: block.paddingBottomPx ?? (block.level === 1 ? 4 : 0),
+            paddingLeft: block.paddingLeftPx ?? 0,
+            paddingRight: block.paddingRightPx ?? 0,
+            marginTop: block.marginTopPx ?? (block.level === 1 ? 8 : 4),
+            marginBottom: block.marginBottomPx ?? 0,
           }}
         >
           {isSel && (
@@ -380,7 +384,8 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
               fontWeight: 700,
               color: block.color || defaults.headingColor,
               textAlign: block.align,
-              lineHeight: 1.25,
+              lineHeight: block.lineHeight ?? 1.25,
+              letterSpacing: block.letterSpacingPx ? `${block.letterSpacingPx}px` : undefined,
             }}
           />
           {isSel && (
@@ -426,7 +431,12 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
             display: 'flex',
             alignItems: 'flex-start',
             gap: 8,
-            paddingLeft: `${indentPx + (marker ? 8 : 0)}px`,
+            paddingTop: pb.paddingTopPx ?? 0,
+            paddingBottom: pb.paddingBottomPx ?? 0,
+            paddingLeft: `${indentPx + (marker ? 8 : 0) + (pb.paddingLeftPx ?? 0)}px`,
+            paddingRight: pb.paddingRightPx ?? 0,
+            marginTop: pb.marginTopPx ?? 0,
+            marginBottom: pb.marginBottomPx ?? 0,
           }}
         >
           {isSel && (
@@ -668,7 +678,15 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
       return (
         <div
           className={`callout-block variant-${block.variant}`}
-          style={{ fontFamily: defaults.fontFamily }}
+          style={{
+            fontFamily: defaults.fontFamily,
+            paddingTop: block.paddingTopPx !== undefined ? `${block.paddingTopPx}px` : undefined,
+            paddingBottom: block.paddingBottomPx !== undefined ? `${block.paddingBottomPx}px` : undefined,
+            paddingLeft: block.paddingLeftPx !== undefined ? `${block.paddingLeftPx}px` : undefined,
+            paddingRight: block.paddingRightPx !== undefined ? `${block.paddingRightPx}px` : undefined,
+            marginTop: block.marginTopPx !== undefined ? `${block.marginTopPx}px` : undefined,
+            marginBottom: block.marginBottomPx !== undefined ? `${block.marginBottomPx}px` : undefined,
+          }}
           onClick={() => onFocusBlock(block.id)}
         >
           {isMeasurement ? (
@@ -686,7 +704,11 @@ export const BlockRenderer: React.FC<BlockRendererProps> = ({
             html={block.html}
             onFocus={() => onFocusBlock(block.id)}
             onChange={(html) => onUpdateBlock({ ...block, html })}
-            style={{ fontSize: `${Math.max(9.5, defaults.baseFontSize - 0.5)}pt`, lineHeight: 1.4 }}
+            style={{
+              fontSize: `${Math.max(9.5, defaults.baseFontSize - 0.5)}pt`,
+              lineHeight: block.lineHeight ?? 1.4,
+              letterSpacing: block.letterSpacingPx !== undefined ? `${block.letterSpacingPx}px` : undefined,
+            }}
           />
         </div>
       );
