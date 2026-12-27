@@ -79,6 +79,10 @@ import { parseRichClipboardBlocks } from './utils/clipboardRichParser';
 import { runOfflineOcrDetailed } from './utils/offlineOcr';
 import {
   applySuggestionToBlock,
+  autoCorrectBlock,
+  autoCorrectDocument,
+  loadPersonalDictionary,
+  scanDocumentSpellingAndGrammar,
   type SpellGrammarIssue,
   type SpellLang,
 } from './utils/spellingGrammar';
@@ -317,14 +321,30 @@ export function App() {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasUnsavedChanges]);
 
+  const handleSaveRfgRef = useRef(handleSaveRfg);
   useEffect(() => {
-    window.rfgDesktop?.onSaveBeforeClose?.(async () => {
-      const ok = await handleSaveRfg();
-      if (ok) {
-        window.rfgDesktop?.confirmCloseNow?.();
+    handleSaveRfgRef.current = handleSaveRfg;
+  }, [handleSaveRfg]);
+
+  // Register Electron close-save listener ONCE with proper unsubscribe cleanup
+  // (Prevents listener stacking across edits that caused duplicate save dialogs and crash on Save & Close!)
+  useEffect(() => {
+    const unsub = window.rfgDesktop?.onSaveBeforeClose?.(async () => {
+      try {
+        const ok = await handleSaveRfgRef.current();
+        if (ok) {
+          window.rfgDesktop?.confirmCloseNow?.();
+        } else {
+          window.rfgDesktop?.cancelClose?.();
+        }
+      } catch {
+        window.rfgDesktop?.cancelClose?.();
       }
     });
-  }, [handleSaveRfg]);
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, []);
 
   const handleUndo = useCallback(() => {
     setHistory((h) => {
@@ -380,9 +400,14 @@ export function App() {
     [replaceDocClean]
   );
 
-  // Electron OS Open With hooks (.rfg and external PDF/Word/Excel/Image files)
+  const openAnyExternalFileRef = useRef(openAnyExternalFile);
   useEffect(() => {
-    window.rfgDesktop?.onOpenedFile?.(({ content }) => {
+    openAnyExternalFileRef.current = openAnyExternalFile;
+  }, [openAnyExternalFile]);
+
+  // Electron OS Open With hooks (.rfg and external PDF/Word/Excel/Image files) — registered once with cleanup
+  useEffect(() => {
+    const unsub1 = window.rfgDesktop?.onOpenedFile?.(({ content }) => {
       try {
         const parsed = JSON.parse(content) as ReportDocument | { document?: ReportDocument };
         const candidate = 'document' in parsed && parsed.document ? parsed.document : (parsed as ReportDocument);
@@ -393,18 +418,22 @@ export function App() {
         // ignore invalid file
       }
     });
-    window.rfgDesktop?.onOpenedExternalFile?.(({ fileName, base64 }) => {
+    const unsub2 = window.rfgDesktop?.onOpenedExternalFile?.(({ fileName, base64 }) => {
       try {
         const binStr = atob(base64);
         const bytes = new Uint8Array(binStr.length);
         for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
         const f = new File([bytes], fileName);
-        openAnyExternalFile(f);
+        openAnyExternalFileRef.current(f);
       } catch {
         // ignore invalid external payload
       }
     });
-  }, [commitDoc, openAnyExternalFile]);
+    return () => {
+      if (typeof unsub1 === 'function') unsub1();
+      if (typeof unsub2 === 'function') unsub2();
+    };
+  }, [commitDoc]);
 
   // Close universal block right-click context menu on outside click or Escape
   useEffect(() => {
@@ -1390,6 +1419,12 @@ export function App() {
   ]);
 
   // Stats for bottom status bar
+  const proofIssueCount = useMemo(() => {
+    const lang = (doc.defaults.spellLang ?? 'en-US') as SpellLang;
+    const ignored = new Set(loadPersonalDictionary());
+    return scanDocumentSpellingAndGrammar(doc, lang, ignored).length;
+  }, [doc]);
+
   const stats = useMemo(() => {
     let words = 0;
     let tables = 0;
@@ -2505,9 +2540,41 @@ export function App() {
             type="button"
             className={`top-btn ${showSpellCheck ? 'primary' : ''}`}
             onClick={() => setShowSpellCheck((v) => !v)}
-            title="Spelling & Grammar Checker (US / UK English)"
+            title="Spelling & Grammar Checker (US / UK English) + Auto-Edit"
           >
             <CheckCircle2 size={14} /> Proofing
+            {proofIssueCount > 0 ? (
+              <span
+                style={{
+                  marginLeft: 3,
+                  background: '#ef4444',
+                  color: '#ffffff',
+                  borderRadius: 999,
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: '0 5px',
+                  lineHeight: '15px',
+                }}
+              >
+                {proofIssueCount}
+              </span>
+            ) : null}
+            {doc.defaults.autoCorrectEnabled ? (
+              <span
+                style={{
+                  marginLeft: 2,
+                  background: '#10b981',
+                  color: '#ffffff',
+                  borderRadius: 4,
+                  fontSize: 9,
+                  fontWeight: 700,
+                  padding: '0 3px',
+                }}
+                title="Auto-Edit is ON"
+              >
+                AUTO
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -2751,6 +2818,31 @@ export function App() {
         {/* Paginated Report Canvas (supports direct Ctrl+V screenshot paste & external file drop!) */}
         <main
           className={`canvas-scroll ${showMarginGuides ? 'margin-guides' : ''}`}
+          onBlurCapture={(e) => {
+            if (!doc.defaults.autoCorrectEnabled) return;
+            const target = e.target as HTMLElement | null;
+            if (!target) return;
+            const blockId =
+              target.getAttribute?.('data-block-id') ||
+              target.closest?.('[data-block-id]')?.getAttribute('data-block-id') ||
+              target.closest?.('[data-table-block-id]')?.getAttribute('data-table-block-id');
+            if (!blockId) return;
+            const lang = (doc.defaults.spellLang ?? 'en-US') as SpellLang;
+            const ignored = new Set(loadPersonalDictionary());
+            setTimeout(() => {
+              commitDoc((prev) => {
+                if (!prev.defaults.autoCorrectEnabled) return prev;
+                const found = prev.blocks.find((b) => b.id === blockId);
+                if (!found) return prev;
+                const res = autoCorrectBlock(found, lang, ignored);
+                if (res.fixes === 0) return prev;
+                return {
+                  ...prev,
+                  blocks: prev.blocks.map((b) => (b.id === blockId ? res.block : b)),
+                };
+              });
+            }, 0);
+          }}
           onDragOver={(e) => {
             if (e.dataTransfer?.types?.includes('Files')) {
               e.preventDefault();
@@ -3657,6 +3749,21 @@ export function App() {
           <SpellCheckPanel
             doc={doc}
             lang={(doc.defaults.spellLang ?? 'en-US') as SpellLang}
+            autoCorrectEnabled={Boolean(doc.defaults.autoCorrectEnabled)}
+            onToggleAutoCorrect={(enabled) =>
+              commitDoc((prev) => ({
+                ...prev,
+                defaults: { ...prev.defaults, autoCorrectEnabled: enabled },
+              }))
+            }
+            onAutoEditAll={(ignoredWords) => {
+              const lang = (doc.defaults.spellLang ?? 'en-US') as SpellLang;
+              const res = autoCorrectDocument(doc, lang, ignoredWords);
+              if (res.fixes > 0) {
+                commitDoc(() => res.doc);
+              }
+              return res.fixes;
+            }}
             onChangeLang={(nextLang) =>
               commitDoc((prev) => ({
                 ...prev,

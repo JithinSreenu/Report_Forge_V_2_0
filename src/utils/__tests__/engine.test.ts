@@ -21,8 +21,12 @@ import { buildTableFromVisionGrid, cluster1DLines, reconstructMixedLayoutWithVis
 import { normalizeEngineeringSymbols } from '../offlineOcr';
 import {
   applySuggestionToBlock,
+  autoCorrectDocument,
+  autoCorrectHtml,
+  autoCorrectText,
   scanDocumentSpellingAndGrammar,
   scanTextForIssues,
+  suggestSimilarWords,
 } from '../spellingGrammar';
 import { instantiateBatchDocument } from '../batchGenerator';
 import {
@@ -922,5 +926,43 @@ describe('Merged-Header Table Split, Spelling/Grammar Engine & Engineering Symbo
     expect(normalizeEngineeringSymbols('Val <= 10 and >= 2, pi * sqrt(4)')).toBe(
       'Val ≤ 10 and ≥ 2, π * √(4)'
     );
+  });
+
+  it('provides fuzzy spelling suggestions, expanded grammar rules, and safe Auto-Edit', () => {
+    expect(suggestSimilarWords('documnt', 'en-US')).toContain('document');
+    expect(suggestSimilarWords('engneer', 'en-US')).toContain('engineer');
+    expect(suggestSimilarWords('voltag', 'en-US')).toContain('voltage');
+
+    const grammarSample = 'We could of checked an report , and they was very unique. i agree.';
+    const gIssues = scanTextForIssues(grammarSample, 'g1', 'en-US', new Set());
+    expect(gIssues.some((i) => i.suggestions.includes('could have'))).toBe(true);
+    expect(gIssues.some((i) => i.suggestions.includes('a report'))).toBe(true);
+    expect(gIssues.some((i) => i.suggestions.includes('report,'))).toBe(true);
+    expect(gIssues.some((i) => i.suggestions.includes('they were'))).toBe(true);
+    expect(gIssues.some((i) => i.suggestions.includes('unique'))).toBe(true);
+    expect(gIssues.some((i) => i.suggestions.some((s) => s.includes('I')))).toBe(true);
+
+    // Safe auto-correct fixes typos/grammar/US-UK without touching formulas or HTML tags
+    const autoText = autoCorrectText('teh colour of the the sensor could of failed.', 'en-US');
+    expect(autoText.fixes).toBeGreaterThanOrEqual(4);
+    expect(autoText.text).toBe('the color of the sensor could have failed.');
+
+    expect(autoCorrectText('=SUM(B2:B5)', 'en-US').text).toBe('=SUM(B2:B5)');
+    const autoHtml = autoCorrectHtml('<b>teh</b> <span style="color:red">colour</span>', 'en-US');
+    expect(autoHtml.html).toBe('<b>the</b> <span style="color:red">color</span>');
+
+    const doc = createStandardReportDocument();
+    doc.blocks.push({
+      id: 'auto_p',
+      type: 'paragraph',
+      html: 'Verify teh colour value.',
+      align: 'left',
+      listType: 'none',
+      indent: 0,
+    });
+    const res = autoCorrectDocument(doc, 'en-US');
+    expect(res.fixes).toBeGreaterThanOrEqual(2);
+    const fixed = res.doc.blocks.find((b) => b.id === 'auto_p');
+    expect(fixed?.type === 'paragraph' && fixed.html).toBe('Verify the color value.');
   });
 });

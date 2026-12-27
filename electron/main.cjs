@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -6,6 +6,24 @@ let mainWindow = null;
 let isDocumentDirty = false;
 let allowForceClose = false;
 let isClosingDialogOpen = false;
+let isSavingDialogOpen = false;
+let isSavingToClose = false;
+
+function destroyMainWindowSafely() {
+  allowForceClose = true;
+  isDocumentDirty = false;
+  isClosingDialogOpen = false;
+  isSavingToClose = false;
+  setImmediate(() => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.destroy();
+      }
+    } catch {
+      // Window already closed
+    }
+  });
+}
 
 function dispatchOpenedFile(targetWin, filePath) {
   if (!targetWin || !filePath || !fs.existsSync(filePath)) return;
@@ -53,9 +71,34 @@ function createWindow(fileToOpen) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      spellcheck: true,
     },
   });
   mainWindow.removeMenu();
+
+  // Native Electron spellcheck right-click suggestions (only pops when right-clicking a misspelled word)
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    if (!params.isEditable || !params.misspelledWord) return;
+    const menuTemplate = [];
+    if (params.dictionarySuggestions && params.dictionarySuggestions.length > 0) {
+      params.dictionarySuggestions.slice(0, 6).forEach((suggestion) => {
+        menuTemplate.push({
+          label: `✓ ${suggestion}`,
+          click: () => mainWindow?.webContents.replaceMisspelling(suggestion),
+        });
+      });
+    } else {
+      menuTemplate.push({ label: 'No suggestions found', enabled: false });
+    }
+    menuTemplate.push(
+      { type: 'separator' },
+      {
+        label: `Add "${params.misspelledWord}" to Dictionary`,
+        click: () => mainWindow?.webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+      }
+    );
+    Menu.buildFromTemplate(menuTemplate).popup({ window: mainWindow });
+  });
 
   const distHtml = path.join(__dirname, '..', 'dist', 'index.html');
   mainWindow.loadFile(distHtml);
@@ -63,7 +106,7 @@ function createWindow(fileToOpen) {
   mainWindow.on('close', (e) => {
     if (allowForceClose || !isDocumentDirty) return;
     e.preventDefault();
-    if (isClosingDialogOpen) return;
+    if (isClosingDialogOpen || isSavingToClose || isSavingDialogOpen) return;
     isClosingDialogOpen = true;
     dialog
       .showMessageBox(mainWindow, {
@@ -79,26 +122,24 @@ function createWindow(fileToOpen) {
         isClosingDialogOpen = false;
         if (!mainWindow || mainWindow.isDestroyed()) return;
         if (res.response === 1) {
-          allowForceClose = true;
-          isDocumentDirty = false;
-          // destroy() bypasses any lingering renderer beforeunload/WASM workers cleanly
-          mainWindow.destroy();
+          destroyMainWindowSafely();
         } else if (res.response === 0) {
+          isSavingToClose = true;
           mainWindow.webContents.send('rfg:save-before-close');
         }
       })
       .catch(() => {
         isClosingDialogOpen = false;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          allowForceClose = true;
-          mainWindow.destroy();
-        }
+        isSavingToClose = false;
+        destroyMainWindowSafely();
       });
   });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
     isClosingDialogOpen = false;
+    isSavingDialogOpen = false;
+    isSavingToClose = false;
     allowForceClose = false;
     isDocumentDirty = false;
   });
@@ -115,24 +156,36 @@ ipcMain.on('rfg:set-dirty-state', (_event, dirty) => {
 });
 
 ipcMain.handle('rfg:save-file-dialog', async (_event, { defaultFileName, content }) => {
-  const res = await dialog.showSaveDialog(mainWindow, {
-    title: 'Save ReportForge Document (.rfg)',
-    defaultPath: defaultFileName || 'report.rfg',
-    filters: [{ name: 'ReportForge Document', extensions: ['rfg', 'json'] }],
-  });
-  if (res.canceled || !res.filePath) return null;
-  fs.writeFileSync(res.filePath, content, 'utf8');
-  isDocumentDirty = false;
-  return res.filePath;
+  if (isSavingDialogOpen) return null;
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  isSavingDialogOpen = true;
+  try {
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Save ReportForge Document (.rfg)',
+      defaultPath: defaultFileName || 'report.rfg',
+      filters: [{ name: 'ReportForge Document', extensions: ['rfg', 'json'] }],
+    });
+    if (res.canceled || !res.filePath) {
+      return null;
+    }
+    fs.writeFileSync(res.filePath, content, 'utf8');
+    isDocumentDirty = false;
+    return res.filePath;
+  } catch (err) {
+    console.error('Save dialog error:', err);
+    return null;
+  } finally {
+    isSavingDialogOpen = false;
+  }
 });
 
 ipcMain.on('rfg:confirm-close-now', () => {
-  allowForceClose = true;
-  isDocumentDirty = false;
+  destroyMainWindowSafely();
+});
+
+ipcMain.on('rfg:cancel-close', () => {
+  isSavingToClose = false;
   isClosingDialogOpen = false;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.destroy();
-  }
 });
 
 app.whenReady().then(() => {
@@ -207,7 +260,7 @@ ipcMain.handle('rfg:open-path-external', async (_event, filePath) => {
 });
 
 ipcMain.handle('rfg:save-pdf', async (_event, { defaultFileName }) => {
-  if (!mainWindow) return null;
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
   const res = await dialog.showSaveDialog(mainWindow, {
     title: 'Save High-Fidelity PDF',
     defaultPath: defaultFileName || 'report.pdf',

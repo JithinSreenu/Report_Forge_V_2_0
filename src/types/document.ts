@@ -92,6 +92,8 @@ export interface ReportDefaults {
   uniformTableFormatLocked?: boolean;
   /** Active spelling & grammar locale (US / UK English) */
   spellLang?: 'en-US' | 'en-GB';
+  /** Auto-Edit (auto-correct spelling, US/UK variants & grammar on blur / apply) */
+  autoCorrectEnabled?: boolean;
 }
 
 export interface WatermarkConfig {

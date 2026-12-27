@@ -12,14 +12,15 @@ interface DesktopBridge {
     folderPath: string,
     localPayload: string
   ) => Promise<{ targetFile: string; remoteContent: string | null }>;
-  onOpenedFile?: (cb: (payload: { filePath: string; content: string }) => void) => void;
-  onOpenedExternalFile?: (cb: (payload: { filePath: string; fileName: string; base64: string }) => void) => void;
+  onOpenedFile?: (cb: (payload: { filePath: string; content: string }) => void) => (() => void) | void;
+  onOpenedExternalFile?: (cb: (payload: { filePath: string; fileName: string; base64: string }) => void) => (() => void) | void;
   openExternalFileDialog?: () => Promise<{ filePath: string; fileName: string; base64: string } | null>;
   openPathWithSystemApp?: (filePath: string) => Promise<boolean>;
   setDirtyState?: (dirty: boolean) => void;
   saveFileDialog?: (defaultFileName: string, content: string) => Promise<string | null>;
-  onSaveBeforeClose?: (cb: () => void) => void;
+  onSaveBeforeClose?: (cb: () => void) => (() => void) | void;
   confirmCloseNow?: () => void;
+  cancelClose?: () => void;
   savePdfDirect?: (defaultFileName: string) => Promise<string | null>;
 }
 
