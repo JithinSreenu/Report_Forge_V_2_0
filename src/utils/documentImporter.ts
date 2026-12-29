@@ -393,12 +393,125 @@ export function convertHtmlToBlocks(html: string): DocBlock[] {
     if (tag === 'table') {
       const trs = Array.from(node.querySelectorAll('tr'));
       if (trs.length > 0) {
-        const matrix = trs.map((tr) =>
-          Array.from(tr.querySelectorAll('th, td')).map((cell) => (cell.textContent ?? '').trim())
-        );
-        const nonEmpty = matrix.filter((r) => r.some((c) => c !== ''));
-        if (nonEmpty.length > 0) {
-          blocks.push(buildTableFromStringMatrix(nonEmpty));
+        // Full HTML table parser preserving colSpan, rowSpan, mergedInto, colors, fills, bold/italic/underline, alignment & checkboxes!
+        const grid: (TableCell | null)[][] = [];
+        let maxCols = 0;
+
+        trs.forEach((tr, rIdx) => {
+          if (!grid[rIdx]) grid[rIdx] = [];
+          const trEl = tr as HTMLElement;
+          const isRowInThead = tr.parentElement?.tagName.toLowerCase() === 'thead';
+          const rowBg = normalizeCssColor(trEl.style.backgroundColor || trEl.getAttribute('bgcolor'));
+          let cCursor = 0;
+          const domCells = Array.from(tr.children).filter(
+            (el) => el.tagName.toLowerCase() === 'td' || el.tagName.toLowerCase() === 'th'
+          ) as HTMLElement[];
+
+          for (const domCell of domCells) {
+            while (grid[rIdx][cCursor] !== undefined) cCursor++;
+            const colSpan = Math.max(1, parseInt(domCell.getAttribute('colspan') || '1', 10) || 1);
+            const rowSpan = Math.max(1, parseInt(domCell.getAttribute('rowspan') || '1', 10) || 1);
+            const isTh = domCell.tagName.toLowerCase() === 'th' || isRowInThead;
+            const rawText = (domCell.innerText || domCell.textContent || '').replace(/\r\n/g, '\n').trim();
+            const bgColor =
+              normalizeCssColor(domCell.style.backgroundColor || domCell.getAttribute('bgcolor')) || rowBg;
+            const color = normalizeCssColor(domCell.style.color || domCell.getAttribute('color'));
+            const alignAttr = (domCell.style.textAlign || domCell.getAttribute('align') || '').toLowerCase();
+            const isNum = /^[-+$₹€]?\s*[\d,]+(\.\d+)?%?$/.test(rawText);
+            const align: 'left' | 'center' | 'right' =
+              alignAttr === 'center'
+                ? 'center'
+                : alignAttr === 'right'
+                ? 'right'
+                : isNum
+                ? 'right'
+                : 'left';
+            const bold =
+              isTh ||
+              domCell.style.fontWeight === 'bold' ||
+              Number(domCell.style.fontWeight) >= 600 ||
+              Boolean(domCell.querySelector('b, strong'));
+            const italic =
+              domCell.style.fontStyle === 'italic' || Boolean(domCell.querySelector('i, em'));
+            const underline =
+              domCell.style.textDecoration.includes('underline') || Boolean(domCell.querySelector('u'));
+
+            let cellObj: TableCell;
+            if (!isTh && (rawText === '✓' || rawText === '✔' || rawText === '☑')) {
+              cellObj = createCell({
+                kind: 'checkbox',
+                checkState: 'checked',
+                align: 'center',
+                bgColor,
+                color,
+                colSpan: colSpan > 1 ? colSpan : undefined,
+                rowSpan: rowSpan > 1 ? rowSpan : undefined,
+              });
+            } else if (!isTh && (rawText === '✗' || rawText === '✘' || rawText === '✖')) {
+              cellObj = createCell({
+                kind: 'checkbox',
+                checkState: 'crossed',
+                align: 'center',
+                bgColor,
+                color,
+                colSpan: colSpan > 1 ? colSpan : undefined,
+                rowSpan: rowSpan > 1 ? rowSpan : undefined,
+              });
+            } else if (!isTh && rawText === '☐') {
+              cellObj = createCell({
+                kind: 'checkbox',
+                checkState: 'unchecked',
+                align: 'center',
+                bgColor,
+                color,
+                colSpan: colSpan > 1 ? colSpan : undefined,
+                rowSpan: rowSpan > 1 ? rowSpan : undefined,
+              });
+            } else {
+              cellObj = createCell({
+                raw: rawText,
+                bold,
+                italic,
+                underline,
+                align,
+                bgColor,
+                color,
+                colSpan: colSpan > 1 ? colSpan : undefined,
+                rowSpan: rowSpan > 1 ? rowSpan : undefined,
+              });
+            }
+
+            grid[rIdx][cCursor] = cellObj;
+            for (let dr = 0; dr < rowSpan; dr++) {
+              for (let dc = 0; dc < colSpan; dc++) {
+                if (dr === 0 && dc === 0) continue;
+                const rr = rIdx + dr;
+                const cc = cCursor + dc;
+                if (!grid[rr]) grid[rr] = [];
+                grid[rr][cc] = createCell({ mergedInto: { r: rIdx, c: cCursor } });
+              }
+            }
+            cCursor += colSpan;
+            if (cCursor > maxCols) maxCols = cCursor;
+          }
+        });
+
+        if (grid.length > 0 && maxCols > 0) {
+          const rows: TableCell[][] = grid.map((r) =>
+            Array.from({ length: maxCols }, (_, ci) => r[ci] ?? createCell())
+          );
+          const equalW = Number((100 / maxCols).toFixed(2));
+          blocks.push({
+            id: nextId('tbl'),
+            type: 'table',
+            caption: '',
+            hasHeaderRow: rows.length > 1,
+            striped: true,
+            showGridLines: true,
+            keepOnSinglePage: true,
+            colWidths: Array.from({ length: maxCols }, () => equalW),
+            rows,
+          });
         }
       }
       return;
@@ -525,7 +638,71 @@ export async function importExcelFile(file: File): Promise<DocBlock[]> {
     }
 
     if (rows.length > 0) {
-      const equalW = Number((100 / colCount).toFixed(2));
+      // Preserve Excel merged cells (!merges -> colSpan, rowSpan, mergedInto)
+      const merges = sheet['!merges'] ?? [];
+      for (const mg of merges) {
+        const sr = mg.s.r - range.s.r;
+        const sc = mg.s.c - range.s.c;
+        const er = mg.e.r - range.s.r;
+        const ec = mg.e.c - range.s.c;
+        if (sr < 0 || sc < 0 || sr >= rows.length || sc >= colCount) continue;
+        const rowSpan = Math.min(rows.length - sr, er - sr + 1);
+        const colSpan = Math.min(colCount - sc, ec - sc + 1);
+        if (rowSpan <= 1 && colSpan <= 1) continue;
+        rows[sr][sc] = {
+          ...rows[sr][sc],
+          colSpan: colSpan > 1 ? colSpan : undefined,
+          rowSpan: rowSpan > 1 ? rowSpan : undefined,
+        };
+        for (let rr = sr; rr < sr + rowSpan; rr++) {
+          for (let cc = sc; cc < sc + colSpan; cc++) {
+            if (rr === sr && cc === sc) continue;
+            rows[rr][cc] = createCell({ mergedInto: { r: sr, c: sc } });
+          }
+        }
+      }
+
+      // Preserve Excel number formats (currency / percent / integer / decimal)
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          const xlCell = sheet[addr];
+          const targetCell = rows[r - range.s.r]?.[c - range.s.c];
+          if (!xlCell || !targetCell || targetCell.mergedInto || typeof xlCell.z !== 'string') continue;
+          const fmt = xlCell.z;
+          if (fmt.includes('%')) targetCell.numberFormat = 'percent';
+          else if (fmt.includes('$')) targetCell.numberFormat = 'currency-usd';
+          else if (fmt.includes('₹')) targetCell.numberFormat = 'currency-inr';
+          else if (fmt.includes('€')) targetCell.numberFormat = 'currency-eur';
+          else if (/^#?,##0(\.0+)?$/.test(fmt.trim())) {
+            targetCell.numberFormat = fmt.includes('.') ? 'number' : 'integer';
+          }
+        }
+      }
+
+      // Preserve proportional Excel column widths (!cols)
+      const xlCols = sheet['!cols'] ?? [];
+      const rawWeights = Array.from({ length: colCount }, (_, cIdx) => {
+        const info = xlCols[range.s.c + cIdx];
+        if (info?.wpx && info.wpx > 0) return info.wpx;
+        if (info?.wch && info.wch > 0) return info.wch * 7;
+        return 100;
+      });
+      const weightSum = rawWeights.reduce((a, b) => a + b, 0) || 100;
+      const colWidths = rawWeights.map((w) => Number(((w / weightSum) * 100).toFixed(2)));
+
+      // Preserve explicit Excel row heights (!rows)
+      const xlRows = sheet['!rows'] ?? [];
+      const hasAnyHeight = xlRows.some((r) => r?.hpx || r?.hpt);
+      const rowHeights = hasAnyHeight
+        ? Array.from({ length: rows.length }, (_, rIdx) => {
+            const ri = xlRows[range.s.r + rIdx];
+            if (ri?.hpx && ri.hpx > 0) return Math.round(ri.hpx);
+            if (ri?.hpt && ri.hpt > 0) return Math.round((ri.hpt * 96) / 72);
+            return null;
+          })
+        : undefined;
+
       blocks.push({
         id: nextId('tbl'),
         type: 'table',
@@ -533,7 +710,9 @@ export async function importExcelFile(file: File): Promise<DocBlock[]> {
         hasHeaderRow: rows.length > 1,
         striped: true,
         showGridLines: true,
-        colWidths: Array.from({ length: colCount }, () => equalW),
+        keepOnSinglePage: rows.length <= 28,
+        colWidths,
+        rowHeights,
         rows,
       });
     }
@@ -718,8 +897,8 @@ export async function importPdfFile(
             };
           });
 
-        // Render vector PDF page at 2x to detect exact bordered tables & header fill colors visually
-        let pageVisionGrid: ReturnType<typeof analyzeAndPrepareVisionCanvas>['grid'] = null;
+        // Render vector PDF page at 2.2x to detect ALL bordered tables & header fill colors visually
+        let pageVisionGrids: ReturnType<typeof analyzeAndPrepareVisionCanvas>['grids'] = [];
         if (typeof document !== 'undefined') {
           try {
             const canvas = document.createElement('canvas');
@@ -729,15 +908,15 @@ export async function importPdfFile(
             if (ctx) {
               await page.render({ canvasContext: ctx, viewport: hiViewport, canvas }).promise;
               const vis = analyzeAndPrepareVisionCanvas(canvas, false);
-              pageVisionGrid = vis.grid;
+              pageVisionGrids = vis.grids;
             }
           } catch {
-            pageVisionGrid = null;
+            pageVisionGrids = [];
           }
         }
 
-        if (pageVisionGrid && spatialTokens.length > 0) {
-          const mixed = reconstructMixedLayoutWithVisionGrid(spatialTokens, pageVisionGrid);
+        if (pageVisionGrids.length > 0 && spatialTokens.length > 0) {
+          const mixed = reconstructMixedLayoutWithVisionGrid(spatialTokens, pageVisionGrids);
           allBlocks.push(...mixed);
         } else {
           const spatialBlocks = reconstructBlocksFromSpatialTokens(spatialTokens, {
@@ -803,6 +982,84 @@ export async function importAnyDocument(
     return { blocks, summary: `Converted ${file.name} into ${blocks.length} editable block(s).` };
   }
 
+  if (lower.endsWith('.rtf')) {
+    onProgress?.('Parsing Rich Text document (.rtf)...', 45);
+    const rawRtf = await file.text();
+    const cleaned = rawRtf
+      .replace(/\{\\[^{}]*\}/g, ' ')
+      .replace(/\\par[d]?/g, '\n')
+      .replace(/\\tab/g, '\t')
+      .replace(/\\'([0-9a-fA-F]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\[a-z]+-?\d* ?/gi, '')
+      .replace(/[{}]/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    const blocks = convertRawTextToBlocks(cleaned, options);
+    onProgress?.('Done', 100);
+    return { blocks, rawText: cleaned, summary: `Converted RTF ${file.name} into ${blocks.length} editable block(s).` };
+  }
+
+  if (lower.endsWith('.json')) {
+    onProgress?.('Parsing structured JSON data...', 45);
+    const rawJson = await file.text();
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      let blocks: DocBlock[] = [];
+      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+        const keys = Array.from(new Set(parsed.flatMap((row) => Object.keys(row as Record<string, unknown>))));
+        const matrix = [
+          keys,
+          ...parsed.map((row) =>
+            keys.map((k) => {
+              const v = (row as Record<string, unknown>)[k];
+              return v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+            })
+          ),
+        ];
+        blocks = [buildTableFromStringMatrix(matrix, file.name.replace(/\.[^.]+$/, ''))];
+      } else if (parsed && typeof parsed === 'object') {
+        const entries = Object.entries(parsed as Record<string, unknown>).map(([k, v]) => [
+          k,
+          v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v),
+        ]);
+        blocks = [buildTableFromStringMatrix([['Field / Key', 'Value'], ...entries], file.name.replace(/\.[^.]+$/, ''))];
+      } else {
+        blocks = convertRawTextToBlocks(rawJson, options);
+      }
+      onProgress?.('Done', 100);
+      return { blocks, rawText: rawJson, summary: `Converted JSON ${file.name} into ${blocks.length} editable table(s).` };
+    } catch {
+      const blocks = convertRawTextToBlocks(rawJson, options);
+      onProgress?.('Done', 100);
+      return { blocks, rawText: rawJson, summary: `Converted ${file.name} as text (${blocks.length} block(s)).` };
+    }
+  }
+
+  if (lower.endsWith('.xml')) {
+    onProgress?.('Parsing XML data...', 45);
+    const rawXml = await file.text();
+    const cleaned = rawXml.replace(/<[^>]+>/g, '\t').replace(/[ \t]{2,}/g, '\t').replace(/\n\s*\n/g, '\n').trim();
+    const blocks = convertRawTextToBlocks(cleaned, options);
+    onProgress?.('Done', 100);
+    return { blocks, rawText: cleaned, summary: `Converted XML ${file.name} into ${blocks.length} editable block(s).` };
+  }
+
+  if (lower.endsWith('.doc')) {
+    onProgress?.('Extracting text from legacy Word (.doc)...', 45);
+    const buf = await file.arrayBuffer();
+    const text = new TextDecoder('latin1')
+      .decode(new Uint8Array(buf))
+      .replace(/[^\x20-\x7E\r\n\t]/g, ' ')
+      .replace(/ {3,}/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length >= 4 && /[A-Za-z]{2}/.test(l))
+      .join('\n');
+    const blocks = convertRawTextToBlocks(text, options);
+    onProgress?.('Done', 100);
+    return { blocks, rawText: text, summary: `Extracted ${blocks.length} editable block(s) from legacy ${file.name}.` };
+  }
+
   if (lower.endsWith('.pdf')) {
     const res = await importPdfFile(file, options, onProgress);
     return {
@@ -844,6 +1101,23 @@ function blobToDataUrl(blob: Blob): Promise<string> {
     reader.onerror = reject;
     reader.readAsDataURL(blob);
   });
+}
+
+function normalizeCssColor(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim().toLowerCase();
+  if (!s || s === 'transparent' || s === 'inherit' || s === 'initial' || s === 'rgba(0, 0, 0, 0)') return undefined;
+  if (/^#[0-9a-f]{3,6}$/i.test(s)) return s;
+  const rgb = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/.exec(s);
+  if (rgb) {
+    return (
+      '#' +
+      [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])]
+        .map((n) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0'))
+        .join('')
+    );
+  }
+  return s;
 }
 
 function escapeHtml(s: string): string {

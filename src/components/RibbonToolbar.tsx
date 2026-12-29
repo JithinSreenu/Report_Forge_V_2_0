@@ -82,13 +82,16 @@ import {
   insertTableColumn,
   insertTableRow,
   insertTableRowAtExactFirst,
+  isTableHeaderRow,
   mergeTableCells,
   moveTableColumn,
   moveTableRow,
   nextId,
   normalizeCellRange,
+  promoteRowToFirstHeading,
   shiftTableCell,
   splitTableCell,
+  toggleTableHeaderRow,
   type CellRangeSelection,
 } from '../utils/tableOps';
 import type { ActiveCellSelection } from './TableBlockView';
@@ -114,6 +117,7 @@ interface RibbonToolbarProps {
   onOpenCoverDesigner?: () => void;
   onOpenTemplateLibrary?: (mode?: 'browse' | 'save-table' | 'save-report') => void;
   onSaveTableTemplate?: (table: TableBlock) => void;
+  onOpenCombineTables?: (tableId: string | null) => void;
   onResetVariableData?: () => void;
   onOpenBatchGenerator?: () => void;
   highlightFixedVar?: boolean;
@@ -146,6 +150,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onOpenCoverDesigner,
   onOpenTemplateLibrary,
   onSaveTableTemplate,
+  onOpenCombineTables,
   onResetVariableData,
   onOpenBatchGenerator,
   highlightFixedVar = false,
@@ -1946,6 +1951,149 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <Save size={13} /> Save Table Template
                   </button>
                 )}
+                {onOpenCombineTables && (
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Combine 2 different tables under a single heading or separate headings"
+                    onClick={() => onOpenCombineTables(activeTable.id)}
+                  >
+                    <Layers size={13} /> Combine Tables
+                  </button>
+                )}
+              </div>
+
+              {/* Per-Table Heading Row Selection & Heading / Body / Row Color Customization */}
+              <div className="ribbon-group">
+                {activeCell && activeCell.blockId === activeTable.id && (
+                  <>
+                    <button
+                      type="button"
+                      className={`tool-btn ${isTableHeaderRow(activeTable, activeCell.row) ? 'active' : ''}`}
+                      title={`Toggle Row ${activeCell.row + 1} as a Heading row (choose ANY row as heading!)`}
+                      onClick={() => onUpdateActiveBlock(toggleTableHeaderRow(activeTable, activeCell.row))}
+                    >
+                      {isTableHeaderRow(activeTable, activeCell.row)
+                        ? `★ Hdr R${activeCell.row + 1}`
+                        : `Make R${activeCell.row + 1} Hdr`}
+                    </button>
+                    {activeCell.row > 0 && (
+                      <button
+                        type="button"
+                        className="tool-btn"
+                        title={`Move Row ${activeCell.row + 1} to Row 1 (top) and make it the Heading row`}
+                        onClick={() => {
+                          onUpdateActiveBlock(promoteRowToFirstHeading(activeTable, activeCell.row));
+                          onSelectCell?.({ blockId: activeTable.id, row: 0, col: activeCell.col });
+                        }}
+                      >
+                        ↑ R{activeCell.row + 1}→Hdr1
+                      </button>
+                    )}
+                  </>
+                )}
+                <label
+                  title="This Table Heading Row Fill Color"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 600 }}
+                >
+                  <span>Hdr Fill</span>
+                  <input
+                    type="color"
+                    aria-label="Table Heading Fill Color"
+                    value={activeTable.headerBgColor || doc.defaults.tableHeaderBg}
+                    onChange={(e) => onUpdateActiveBlock({ ...activeTable, headerBgColor: e.target.value })}
+                    style={{ width: 22, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 3, cursor: 'pointer' }}
+                  />
+                </label>
+                <label
+                  title="This Table Heading Row Text Color"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 600 }}
+                >
+                  <span>Hdr Txt</span>
+                  <input
+                    type="color"
+                    aria-label="Table Heading Text Color"
+                    value={activeTable.headerTextColor || doc.defaults.tableHeaderColor}
+                    onChange={(e) => onUpdateActiveBlock({ ...activeTable, headerTextColor: e.target.value })}
+                    style={{ width: 22, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 3, cursor: 'pointer' }}
+                  />
+                </label>
+                <label
+                  title="Other (Body) Rows Fill Color"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 600 }}
+                >
+                  <span>Rows Fill</span>
+                  <input
+                    type="color"
+                    aria-label="Table Body Rows Fill Color"
+                    value={activeTable.bodyBgColor || '#ffffff'}
+                    onChange={(e) => onUpdateActiveBlock({ ...activeTable, bodyBgColor: e.target.value })}
+                    style={{ width: 22, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 3, cursor: 'pointer' }}
+                  />
+                </label>
+                <label
+                  title="Alternating (Striped) Rows Fill Color"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 600 }}
+                >
+                  <span>Alt Fill</span>
+                  <input
+                    type="color"
+                    aria-label="Table Alternating Rows Fill Color"
+                    value={activeTable.bodyAltBgColor || '#f8fafc'}
+                    onChange={(e) => onUpdateActiveBlock({ ...activeTable, bodyAltBgColor: e.target.value })}
+                    style={{ width: 22, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 3, cursor: 'pointer' }}
+                  />
+                </label>
+                {activeCell && activeCell.blockId === activeTable.id && (
+                  <label
+                    title={`Color ONLY Row ${activeCell.row + 1} Background`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 600 }}
+                  >
+                    <span>R{activeCell.row + 1}</span>
+                    <input
+                      type="color"
+                      aria-label={`Row ${activeCell.row + 1} Fill Color`}
+                      value={activeTable.rowBgColors?.[activeCell.row] || '#fef3c7'}
+                      onChange={(e) =>
+                        onUpdateActiveBlock({
+                          ...activeTable,
+                          rowBgColors: {
+                            ...(activeTable.rowBgColors ?? {}),
+                            [activeCell.row]: e.target.value,
+                          },
+                        })
+                      }
+                      style={{ width: 22, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 3, cursor: 'pointer' }}
+                    />
+                  </label>
+                )}
+                {(activeTable.headerBgColor ||
+                  activeTable.headerTextColor ||
+                  activeTable.bodyBgColor ||
+                  activeTable.bodyAltBgColor ||
+                  activeTable.rowBgColors ||
+                  activeTable.rowTextColors) && (
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title="Reset this table's custom heading & row colors to default"
+                    style={{ fontSize: 10.5 }}
+                    onClick={() =>
+                      onUpdateActiveBlock({
+                        ...activeTable,
+                        headerBgColor: undefined,
+                        headerTextColor: undefined,
+                        bodyBgColor: undefined,
+                        bodyAltBgColor: undefined,
+                        bodyTextColor: undefined,
+                        rowBgColors: undefined,
+                        rowTextColors: undefined,
+                      })
+                    }
+                  >
+                    <RotateCcw size={11} /> Reset
+                  </button>
+                )}
               </div>
 
               <div className="ribbon-group">
@@ -2020,43 +2168,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   />
                   Keep 1 Page
                 </label>
-                <span className="ribbon-label" style={{ marginLeft: 4 }}>Hdr Fill:</span>
-                <input
-                  type="color"
-                  title="Table Column Heading Background Fill Color"
-                  value={activeTable.rows[0]?.[0]?.bgColor ?? doc.defaults.tableHeaderBg}
-                  onChange={(e) => {
-                    const bg = e.target.value;
-                    const nextRows = activeTable.rows.map((r, ri) =>
-                      ri === 0 ? r.map((c) => ({ ...c, bgColor: bg, bold: true })) : r
-                    );
-                    onUpdateActiveBlock({ ...activeTable, hasHeaderRow: true, rows: nextRows });
-                    onChangeDoc((prev) => ({
-                      ...prev,
-                      defaults: { ...prev.defaults, tableHeaderBg: bg },
-                    }));
-                  }}
-                  style={{ width: 24, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 4, cursor: 'pointer' }}
-                />
-                <span className="ribbon-label">Hdr Text:</span>
-                <input
-                  type="color"
-                  title="Table Column Heading Text Color"
-                  value={activeTable.rows[0]?.[0]?.color ?? doc.defaults.tableHeaderColor}
-                  onChange={(e) => {
-                    const col = e.target.value;
-                    const nextRows = activeTable.rows.map((r, ri) =>
-                      ri === 0 ? r.map((c) => ({ ...c, color: col })) : r
-                    );
-                    onUpdateActiveBlock({ ...activeTable, rows: nextRows });
-                    onChangeDoc((prev) => ({
-                      ...prev,
-                      defaults: { ...prev.defaults, tableHeaderColor: col },
-                    }));
-                  }}
-                  style={{ width: 24, height: 22, padding: 0, border: '1px solid #cbd5e1', borderRadius: 4, cursor: 'pointer' }}
-                />
-                <span className="ribbon-label">Hdr Size:</span>
+                <span className="ribbon-label" style={{ marginLeft: 4 }}>Hdr Size:</span>
                 <select
                   className="tool-select"
                   title="Table Heading Font Size (updates header row & standard size)"
@@ -2072,7 +2184,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       defaults: { ...prev.defaults, tableHeaderFontSize: sz },
                     }));
                   }}
-                  style={{ width: 62 }}
+                  style={{ width: 68 }}
                 >
                   {[8, 9, 9.5, 10, 10.5, 11, 12, 13, 14, 16, 18].map((sz) => (
                     <option key={sz} value={sz}>

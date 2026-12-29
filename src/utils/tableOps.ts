@@ -737,3 +737,209 @@ export function splitTableBlockIntoTwo(
 
   return [part1, part2];
 }
+
+/**
+ * Returns true if the given 0-based rowIndex is designated as a Heading row
+ * (supports explicit arbitrary `headerRowIndices` as well as standard leading `headerRowCount`).
+ */
+export function isTableHeaderRow(table: TableBlock, rowIndex: number): boolean {
+  if (table.headerRowIndices && table.headerRowIndices.length > 0) {
+    return table.headerRowIndices.includes(rowIndex);
+  }
+  if (!table.hasHeaderRow) return false;
+  return rowIndex < Math.max(1, getEffectiveHeaderRowCount(table));
+}
+
+/**
+ * Toggles any row index as a Heading row (supports choosing any row or multiple rows as heading).
+ */
+export function toggleTableHeaderRow(table: TableBlock, rowIndex: number): TableBlock {
+  if (rowIndex < 0 || rowIndex >= table.rows.length) return table;
+  const currentSet = new Set<number>(
+    table.headerRowIndices && table.headerRowIndices.length > 0
+      ? table.headerRowIndices
+      : table.hasHeaderRow
+      ? Array.from({ length: Math.max(1, getEffectiveHeaderRowCount(table)) }, (_, i) => i)
+      : []
+  );
+  if (currentSet.has(rowIndex)) currentSet.delete(rowIndex);
+  else currentSet.add(rowIndex);
+  const nextIndices = Array.from(currentSet).sort((a, b) => a - b);
+  return {
+    ...table,
+    hasHeaderRow: nextIndices.length > 0,
+    headerRowIndices: nextIndices.length > 0 ? nextIndices : undefined,
+    headerRowCount: nextIndices.includes(0) ? nextIndices.filter((v, idx) => v === idx).length || 1 : undefined,
+  };
+}
+
+/**
+ * Moves the chosen row to row 0 (first row) and marks it as the table's Heading row,
+ * keeping formula references and per-row colors consistent.
+ */
+export function promoteRowToFirstHeading(table: TableBlock, rowIndex: number): TableBlock {
+  if (rowIndex <= 0 || rowIndex >= table.rows.length) {
+    return {
+      ...table,
+      hasHeaderRow: true,
+      headerRowIndices: table.headerRowIndices ? Array.from(new Set([0, ...table.headerRowIndices])).sort((a, b) => a - b) : [0],
+    };
+  }
+  let working: TableBlock = { ...table };
+  let cur = rowIndex;
+  while (cur > 0) {
+    const moved = moveTableRow(working, cur, 'up');
+    working = moved.table;
+    cur = moved.nextRow;
+  }
+  return {
+    ...working,
+    hasHeaderRow: true,
+    headerRowCount: 1,
+    headerRowIndices: [0],
+  };
+}
+
+/**
+ * Combines two tables into one unified TableBlock:
+ * - Handles differing column counts by padding narrower rows cleanly & normalizing colWidths.
+ * - Remaps Excel formulas in Table B for their new row positions.
+ * - mode: 'single-heading' -> combines under Table A's heading (dropping duplicate Table B header row).
+ * - mode: 'keep-both-headings' -> keeps both heading rows (and optional Table B sub-caption banner).
+ */
+export function combineTwoTables(
+  tableA: TableBlock,
+  tableB: TableBlock,
+  options: {
+    mode: 'single-heading' | 'keep-both-headings';
+    caption?: string;
+    includeSubCaptionRow?: boolean;
+  }
+): TableBlock {
+  const colsA = tableA.rows[0]?.length ?? 1;
+  const colsB = tableB.rows[0]?.length ?? 1;
+  const targetCols = Math.max(colsA, colsB, 1);
+
+  const shiftByDelta = (raw: string, delta: number): string => {
+    let cur = raw;
+    const step: 1 | -1 = delta > 0 ? 1 : -1;
+    for (let i = 0; i < Math.abs(delta); i++) {
+      cur = shiftFormulaReferences(cur, 'row', 0, step);
+    }
+    return cur;
+  };
+
+  const padRow = (row: TableCell[], rowShift: number, formulaRowShift: number): TableCell[] => {
+    const cloned: TableCell[] = row.map((cell) => {
+      const nextRaw =
+        formulaRowShift !== 0 && cell.raw?.trim().startsWith('=')
+          ? shiftByDelta(cell.raw, formulaRowShift)
+          : cell.raw;
+      return {
+        ...cell,
+        id: nextId('cell'),
+        raw: nextRaw,
+        mergedInto: cell.mergedInto
+          ? { r: cell.mergedInto.r + rowShift, c: cell.mergedInto.c }
+          : undefined,
+      };
+    });
+    while (cloned.length < targetCols) {
+      cloned.push(createCell());
+    }
+    return cloned;
+  };
+
+  const hdrA = new Set<number>(
+    tableA.headerRowIndices && tableA.headerRowIndices.length > 0
+      ? tableA.headerRowIndices
+      : tableA.hasHeaderRow
+      ? Array.from({ length: Math.max(1, getEffectiveHeaderRowCount(tableA)) }, (_, i) => i)
+      : []
+  );
+
+  const rowsA = tableA.rows.map((row) => padRow(row, 0, 0));
+
+  const hdrCountB = getEffectiveHeaderRowCount(tableB);
+  const startB = options.mode === 'single-heading' && tableB.hasHeaderRow ? Math.min(tableB.rows.length, hdrCountB) : 0;
+
+  const combinedRows: TableCell[][] = [...rowsA];
+  const combinedHeaderIndices = new Set<number>(hdrA);
+  const combinedRowBg: Record<number, string> = { ...(tableA.rowBgColors ?? {}) };
+  const combinedRowText: Record<number, string> = { ...(tableA.rowTextColors ?? {}) };
+
+  if (options.mode === 'keep-both-headings' && options.includeSubCaptionRow && tableB.caption.trim()) {
+    const bannerIdx = combinedRows.length;
+    const bannerRow: TableCell[] = [
+      createCell({
+        raw: tableB.caption.trim(),
+        bold: true,
+        align: 'left',
+        colSpan: targetCols,
+        bgColor: tableB.headerBgColor || tableA.headerBgColor || '#334155',
+        color: tableB.headerTextColor || tableA.headerTextColor || '#ffffff',
+      }),
+    ];
+    for (let c = 1; c < targetCols; c++) {
+      bannerRow.push(createCell({ mergedInto: { r: bannerIdx, c: 0 } }));
+    }
+    combinedRows.push(bannerRow);
+    combinedHeaderIndices.add(bannerIdx);
+  }
+
+  const destStartB = combinedRows.length;
+  const formulaRowShiftB = destStartB - startB;
+  const hdrBSet = new Set<number>(
+    tableB.headerRowIndices && tableB.headerRowIndices.length > 0
+      ? tableB.headerRowIndices
+      : tableB.hasHeaderRow
+      ? Array.from({ length: Math.max(1, hdrCountB) }, (_, i) => i)
+      : []
+  );
+
+  for (let r = startB; r < tableB.rows.length; r++) {
+    const destR = combinedRows.length;
+    const rowShift = destStartB - startB;
+    const clonedRow = padRow(tableB.rows[r], rowShift, formulaRowShiftB);
+    combinedRows.push(clonedRow);
+    if (options.mode === 'keep-both-headings' && hdrBSet.has(r)) {
+      combinedHeaderIndices.add(destR);
+      if (tableB.headerBgColor) combinedRowBg[destR] = tableB.headerBgColor;
+      if (tableB.headerTextColor) combinedRowText[destR] = tableB.headerTextColor;
+    } else if (tableB.rowBgColors?.[r]) {
+      combinedRowBg[destR] = tableB.rowBgColors[r];
+    }
+    if (tableB.rowTextColors?.[r]) {
+      combinedRowText[destR] = tableB.rowTextColors[r];
+    }
+  }
+
+  const colWidths =
+    colsA >= colsB && tableA.colWidths.length === targetCols
+      ? [...tableA.colWidths]
+      : colsB > colsA && tableB.colWidths.length === targetCols
+      ? [...tableB.colWidths]
+      : Array.from({ length: targetCols }, () => Number((100 / targetCols).toFixed(2)));
+
+  const sortedHdrs = Array.from(combinedHeaderIndices).sort((a, b) => a - b);
+  const nextCaption =
+    options.caption !== undefined
+      ? options.caption
+      : options.mode === 'single-heading'
+      ? tableA.caption || tableB.caption
+      : [tableA.caption, tableB.caption].filter(Boolean).join(' & ');
+
+  return {
+    ...tableA,
+    caption: nextCaption,
+    hasHeaderRow: sortedHdrs.length > 0,
+    headerRowCount: sortedHdrs.includes(0) ? sortedHdrs.filter((v, idx) => v === idx).length || 1 : undefined,
+    headerRowIndices: sortedHdrs.length > 0 ? sortedHdrs : undefined,
+    rowBgColors: Object.keys(combinedRowBg).length > 0 ? combinedRowBg : undefined,
+    rowTextColors: Object.keys(combinedRowText).length > 0 ? combinedRowText : undefined,
+    colWidths,
+    rowHeights: undefined,
+    splitPartOffsets: undefined,
+    rows: combinedRows,
+  };
+}

@@ -329,12 +329,13 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
               Drop file, click to browse, or press Ctrl+V to paste a screenshot / table snip
             </div>
             <div style={{ fontSize: 11.5, color: '#64748b' }}>
-              Supports: <strong>PDF</strong> (exact layout + offline OCR) · <strong>Images</strong> (.png, .jpg, .webp OCR) ·{' '}
-              <strong>Word</strong> (.docx) · <strong>Excel</strong> (.xlsx, .xls, .csv) · <strong>Text / MD / HTML</strong>
+              Supports: <strong>PDF</strong> (multi-table + deskew OCR) · <strong>Images</strong> (.png, .jpg, .webp, .tiff OCR) ·{' '}
+              <strong>Word</strong> (.docx, .doc, .rtf) · <strong>Excel</strong> (.xlsx, .xls, .csv, .tsv — preserves merges &amp; widths) ·{' '}
+              <strong>JSON / XML / HTML / MD / TXT</strong>
             </div>
             <input
               type="file"
-              accept=".pdf,.docx,.xlsx,.xls,.csv,.tsv,.txt,.md,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp"
+              accept=".pdf,.docx,.doc,.rtf,.xlsx,.xls,.csv,.tsv,.txt,.log,.md,.markdown,.html,.htm,.json,.xml,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tiff,.tif"
               hidden
               onChange={(e) => {
                 const f = e.target.files?.[0];

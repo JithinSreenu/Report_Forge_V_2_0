@@ -317,6 +317,18 @@ export interface TableBlock {
   hasHeaderRow: boolean;
   /** Explicit merged header row count (auto-detected from rowSpan on row 0 if omitted) */
   headerRowCount?: number;
+  /** Optional explicit 0-based row indices marked as Heading rows (allows ANY row or multiple heading rows) */
+  headerRowIndices?: number[];
+  /** Per-table custom heading row background & text colors */
+  headerBgColor?: string;
+  headerTextColor?: string;
+  /** Per-table custom body (other rows) background, alternating stripe & text colors */
+  bodyBgColor?: string;
+  bodyAltBgColor?: string;
+  bodyTextColor?: string;
+  /** Per-row custom background & text color overrides (0-based rowIndex -> hex) */
+  rowBgColors?: Record<number, string>;
+  rowTextColors?: Record<number, string>;
   /** Repeat heading rows on continuation splits/pages (default true; false = heading only on first split) */
   repeatHeaderOnSplit?: boolean;
   striped: boolean;

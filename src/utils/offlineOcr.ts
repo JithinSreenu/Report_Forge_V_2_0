@@ -19,12 +19,12 @@ export type OcrProfile = 'auto' | 'table' | 'symbols' | 'handwriting';
 
 /**
  * Normalizes common engineering, math, and Greek symbol OCR misreads into crisp Unicode symbols
- * (Ω, π, µ, °, ±, ≤, ≥, ×, ÷, √, ∞, Δ, α, β) without corrupting normal prose words.
+ * (Ω, π, µ, °, ±, ≤, ≥, ×, ÷, ≠, ≈, →, √, ∞, Δ, α, β, θ, ², ³) without corrupting normal prose words.
  */
 export function normalizeEngineeringSymbols(raw: string): string {
   if (!raw) return raw;
   return raw
-    .replace(/(\d+(?:\.\d+)?)\s*(?:ohm|ohms)\b/gi, '$1 Ω')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:ohm|ohms|0hm|ohrn)\b/gi, '$1 Ω')
     .replace(/(\d+(?:\.\d+)?)\s*(?:kohm|kohms)\b/gi, '$1 kΩ')
     .replace(/(\d+(?:\.\d+)?)\s*(?:mohm|mohms)\b/gi, '$1 MΩ')
     .replace(/(\d+(?:\.\d+)?)\s*uF\b/g, '$1 µF')
@@ -32,15 +32,24 @@ export function normalizeEngineeringSymbols(raw: string): string {
     .replace(/(\d+(?:\.\d+)?)\s*um\b/g, '$1 µm')
     .replace(/(\d+(?:\.\d+)?)\s*uH\b/g, '$1 µH')
     .replace(/(\d+(?:\.\d+)?)\s*uV\b/g, '$1 µV')
+    .replace(/(\d+(?:\.\d+)?)\s*us\b/g, '$1 µs')
     .replace(/(\d+(?:\.\d+)?)\s*(?:deg\s*C|°\s*c|\boC\b)/gi, '$1 °C')
     .replace(/(\d+(?:\.\d+)?)\s*(?:deg\s*F|°\s*f|\boF\b)/gi, '$1 °F')
+    .replace(/(\d+(?:\.\d+)?)\s*deg\b/gi, '$1°')
     .replace(/\+\s*\/\s*-/g, '±')
     .replace(/<=/g, '≤')
     .replace(/>=/g, '≥')
+    .replace(/!=/g, '≠')
+    .replace(/~=/g, '≈')
+    .replace(/->/g, '→')
     .replace(/\bpi\s*(?=[*×=/+\-)\d])/gi, 'π ')
     .replace(/([=+\-(])\s*pi\b/gi, '$1 π')
     .replace(/\bsqrt\s*\(/gi, '√(')
     .replace(/\bdelta\s+([A-Z])/gi, 'Δ$1')
+    .replace(/\balpha\b/gi, 'α')
+    .replace(/\bbeta\b/gi, 'β')
+    .replace(/\bgamma\b/gi, 'γ')
+    .replace(/\btheta\b/gi, 'θ')
     .replace(/\binfinity\b/gi, '∞');
 }
 
@@ -232,14 +241,21 @@ export async function runOfflineOcrDetailed(
 
   let ocrInput: Blob | HTMLCanvasElement | string = source;
   let ocrCanvas: HTMLCanvasElement | null = null;
+  let otsuCanvas: HTMLCanvasElement | undefined;
   let visionGrid: ReturnType<typeof analyzeAndPrepareVisionCanvas>['grid'] = null;
+  let visionGrids: ReturnType<typeof analyzeAndPrepareVisionCanvas>['grids'] = [];
 
   if (canvasOrImg) {
     const visionRes = analyzeAndPrepareVisionCanvas(canvasOrImg, enhanceContrast);
     ocrCanvas = visionRes.ocrCanvas;
+    otsuCanvas = visionRes.otsuCanvas;
     ocrInput = visionRes.ocrCanvas;
     visionGrid = visionRes.grid;
+    visionGrids = visionRes.grids;
   }
+
+  const scoreTokens = (toks: { text: string; conf?: number }[]) =>
+    toks.reduce((sum, t) => sum + Math.max(1, t.conf ?? 55) * Math.min(20, t.text.length), 0);
 
   let worker: Worker;
   try {
@@ -276,6 +292,22 @@ export async function runOfflineOcrDetailed(
     let tsv = result.data.tsv || '';
     let confidence = result.data.confidence ?? 0;
     let tokens = tsv ? parseTesseractTsvToTokens(tsv) : [];
+    let bestScore = scoreTokens(tokens);
+
+    // Dual-pass Otsu voting: on crisp scans/PDFs, global Otsu binarization often beats adaptive thresholding
+    if (otsuCanvas && (profile === 'auto' || profile === 'table' || profile === 'symbols') && confidence < 92) {
+      onProgress?.('Cross-checking with Otsu high-contrast pass...', 62);
+      const otsuRes = await worker.recognize(otsuCanvas, {}, { text: true, tsv: true });
+      const otsuTokens = otsuRes.data.tsv ? parseTesseractTsvToTokens(otsuRes.data.tsv) : [];
+      const otsuScore = scoreTokens(otsuTokens);
+      if (otsuScore > bestScore * 1.04) {
+        tokens = otsuTokens;
+        tsv = otsuRes.data.tsv || tsv;
+        rawText = normalizeEngineeringSymbols(otsuRes.data.text || rawText);
+        confidence = otsuRes.data.confidence ?? confidence;
+        bestScore = otsuScore;
+      }
+    }
 
     // Multi-pass voting for Handwriting & Symbols mode: compare Sparse Text pass against primary pass
     if ((profile === 'handwriting' || profile === 'symbols') && ocrCanvas) {
@@ -285,11 +317,13 @@ export async function runOfflineOcrDetailed(
       const altRes = await worker.recognize(altInput, {}, { text: true, tsv: true });
       const altTokens = altRes.data.tsv ? parseTesseractTsvToTokens(altRes.data.tsv) : [];
       const altConf = altRes.data.confidence ?? 0;
-      if (altTokens.length > tokens.length || (altTokens.length >= tokens.length && altConf > confidence + 3)) {
+      const altScore = scoreTokens(altTokens);
+      if (altScore > bestScore || (altTokens.length >= tokens.length && altConf > confidence + 3)) {
         tokens = altTokens;
         tsv = altRes.data.tsv || tsv;
         rawText = normalizeEngineeringSymbols(altRes.data.text || rawText);
         confidence = altConf;
+        bestScore = altScore;
       }
       await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
     }
@@ -309,36 +343,38 @@ export async function runOfflineOcrDetailed(
     }
 
     let blocks: DocBlock[] = [];
-    if (visionGrid && ocrCanvas) {
-      // Hybrid per-cell crop refinement for missing, header, or low-confidence cells containing ink
-      const { buckets } = mapTokensToVisionCells(tokens, visionGrid);
+    if (visionGrids.length > 0 && ocrCanvas) {
+      // Hybrid per-cell crop refinement across ALL detected tables on the page
       const cellOverrides: Record<string, string> = {};
-      const totalCells = visionGrid.rowBounds.length * visionGrid.colBounds.length;
-      const maxCropRefineCells = 120;
+      let refinedCount = 0;
 
-      if (totalCells <= maxCropRefineCells) {
-        const targets: { r: number; c: number }[] = [];
-        for (let r = 0; r < visionGrid.rowBounds.length; r++) {
-          for (let c = 0; c < visionGrid.colBounds.length; c++) {
+      for (let gIdx = 0; gIdx < visionGrids.length; gIdx++) {
+        const g = visionGrids[gIdx];
+        const { buckets } = mapTokensToVisionCells(tokens, g);
+        const totalCells = g.rowBounds.length * g.colBounds.length;
+        if (totalCells > 140) continue;
+
+        const targets: { r: number; c: number; isSingleLine: boolean }[] = [];
+        for (let r = 0; r < g.rowBounds.length; r++) {
+          const rowH = g.rowBounds[r][1] - g.rowBounds[r][0];
+          for (let c = 0; c < g.colBounds.length; c++) {
             const cellTokens = buckets[r][c];
             const minConf =
               cellTokens.length > 0
                 ? Math.min(...cellTokens.map((t) => t.conf ?? 90))
                 : 0;
-            if (cellTokens.length === 0 || minConf < 78) {
-              targets.push({ r, c });
+            if (cellTokens.length === 0 || minConf < 82) {
+              targets.push({ r, c, isSingleLine: rowH < 52 });
             }
           }
         }
 
         if (targets.length > 0) {
-          onProgress?.(`Refining ${targets.length} table cell(s) pixel-by-pixel...`, 84);
-          await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
-          for (let idx = 0; idx < targets.length; idx++) {
-            const { r, c } = targets[idx];
-            const crop = renderVisionCellCropCanvas(ocrCanvas, visionGrid, r, c);
+          refinedCount += targets.length;
+          onProgress?.(`Refining ${refinedCount} table cell(s) pixel-by-pixel...`, 84);
+          for (const { r, c, isSingleLine } of targets) {
+            const crop = renderVisionCellCropCanvas(ocrCanvas, g, r, c);
             if (!crop) continue;
-            // Fast ink check: skip truly empty white cells
             const cCtx = crop.getContext('2d', { willReadFrequently: true });
             if (cCtx) {
               const imgData = cCtx.getImageData(0, 0, crop.width, crop.height).data;
@@ -348,6 +384,9 @@ export async function runOfflineOcrDetailed(
               }
               if (darkPixels < 3) continue;
             }
+            await worker.setParameters({
+              tessedit_pageseg_mode: isSingleLine ? PSM.SINGLE_LINE : PSM.SINGLE_BLOCK,
+            });
             const cellRes = await worker.recognize(crop, {}, { text: true });
             const cleanedCell = (cellRes.data.text || '')
               .replace(/\r\n/g, '\n')
@@ -357,14 +396,14 @@ export async function runOfflineOcrDetailed(
               .join('\n')
               .trim();
             if (cleanedCell) {
-              cellOverrides[`${r}:${c}`] = normalizeEngineeringSymbols(cleanedCell);
+              cellOverrides[`${gIdx}:${r}:${c}`] = normalizeEngineeringSymbols(cleanedCell);
             }
           }
           await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
         }
       }
 
-      blocks = reconstructMixedLayoutWithVisionGrid(tokens, visionGrid, cellOverrides, caption);
+      blocks = reconstructMixedLayoutWithVisionGrid(tokens, visionGrids, cellOverrides, caption);
     } else if (tokens.length > 0) {
       blocks = reconstructBlocksFromSpatialTokens(tokens, { forceTable, caption });
     }

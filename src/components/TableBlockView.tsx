@@ -17,13 +17,16 @@ import {
   insertTableColumn,
   insertTableRow,
   insertTableRowAtExactFirst,
+  isTableHeaderRow,
   mergeTableCells,
   moveTableColumn,
   moveTableRow,
   normalizeCellRange,
+  promoteRowToFirstHeading,
   shiftTableCell,
   splitTableCell,
   swapTableCells,
+  toggleTableHeaderRow,
   type CellRangeSelection,
 } from '../utils/tableOps';
 
@@ -1002,7 +1005,7 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
         <tbody>
           {visibleRowIndices.map((rIdx) => {
             const row = block.rows[rIdx];
-            const isHeader = (isUniformEnforced || block.hasHeaderRow) && rIdx < Math.max(1, headerRowCount);
+            const isHeader = isUniformEnforced ? rIdx < Math.max(1, headerRowCount) : isTableHeaderRow(block, rIdx);
             const isEvenStriped = !isHeader && (isUniformEnforced || block.striped) && rIdx % 2 === 0;
             const customRowHeight = block.rowHeights?.[rIdx] ?? null;
 
@@ -1046,10 +1049,12 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
 
                   const Tag = isHeader ? 'th' : 'td';
                   const defaultBg = isHeader
-                    ? defaults.tableHeaderBg
+                    ? block.headerBgColor || defaults.tableHeaderBg
                     : isEvenStriped
-                    ? '#f8fafc'
-                    : '#ffffff';
+                    ? block.bodyAltBgColor || '#f8fafc'
+                    : block.bodyBgColor || '#ffffff';
+                  const rowBgOverride = !isUniformEnforced ? block.rowBgColors?.[rIdx] : undefined;
+                  const rowTextOverride = !isUniformEnforced ? block.rowTextColors?.[rIdx] : undefined;
                   const validationState = isHeader ? null : evaluateCellValidation(ev, cell.validation);
                   const modeBg =
                     highlightFixedVar && !isHeader
@@ -1067,7 +1072,9 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                       : null;
                   const cellBg =
                     validationBg ||
-                    (isUniformEnforced ? modeBg || defaultBg : cell.bgColor || modeBg || defaultBg);
+                    (isUniformEnforced
+                      ? modeBg || (isHeader ? defaults.tableHeaderBg : isEvenStriped ? '#f8fafc' : '#ffffff')
+                      : cell.bgColor || modeBg || rowBgOverride || defaultBg);
                   const cellColor =
                     validationState === 'pass'
                       ? '#15803d'
@@ -1077,7 +1084,11 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
                       ? isHeader
                         ? defaults.tableHeaderColor
                         : defaults.textColor
-                      : cell.color || (isHeader ? defaults.tableHeaderColor : defaults.textColor);
+                      : cell.color ||
+                        rowTextOverride ||
+                        (isHeader
+                          ? block.headerTextColor || defaults.tableHeaderColor
+                          : block.bodyTextColor || defaults.textColor);
                   const cellFontSize = isUniformEnforced
                     ? isHeader
                       ? defaults.tableHeaderFontSize
@@ -1726,6 +1737,31 @@ export const TableBlockView: React.FC<TableBlockViewProps> = ({
               }}
             >
               Fill Down Values/Formulas (Ctrl+D)
+            </button>
+          )}
+          <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+          <button
+            className="tool-btn"
+            style={{ justifyContent: 'flex-start' }}
+            onClick={() => {
+              onUpdateBlock(toggleTableHeaderRow(block, contextMenu.row));
+              setContextMenu(null);
+            }}
+          >
+            {isTableHeaderRow(block, contextMenu.row)
+              ? `Remove Heading Style (Row ${contextMenu.row + 1})`
+              : `★ Make Row ${contextMenu.row + 1} a Heading Row`}
+          </button>
+          {contextMenu.row > 0 && (
+            <button
+              className="tool-btn"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={() => {
+                onUpdateBlock(promoteRowToFirstHeading(block, contextMenu.row));
+                setContextMenu(null);
+              }}
+            >
+              ↑ Move Row {contextMenu.row + 1} to Row 1 as Heading
             </button>
           )}
           <hr style={{ width: '100%', border: 'none', borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />

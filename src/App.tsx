@@ -32,6 +32,7 @@ import {
 import logoSvg from './assets/reportforge-logo.svg';
 import { BatchReportModal } from './components/BatchReportModal';
 import { BlockRenderer } from './components/BlockRenderer';
+import { CombineTablesModal } from './components/CombineTablesModal';
 import { CommentsDrawer } from './components/CommentsDrawer';
 import { CoverDesignerModal } from './components/CoverDesignerModal';
 import { SpellCheckPanel } from './components/SpellCheckPanel';
@@ -105,6 +106,7 @@ import {
 } from './utils/paginationEngine';
 import { applyInlineCommand, clearInlineFormatting } from './utils/richText';
 import {
+  combineTwoTables,
   createCell,
   createRevisionBlock,
   createStampBlock,
@@ -194,6 +196,8 @@ export function App() {
   const [showVersionHistory, setShowVersionHistory] = useState(false);
   const [showCommentsDrawer, setShowCommentsDrawer] = useState(false);
   const [showSpellCheck, setShowSpellCheck] = useState(false);
+  const [combineTablesInitId, setCombineTablesInitId] = useState<string | null>(null);
+  const [showCombineTables, setShowCombineTables] = useState(false);
   const [pasteSpecialState, setPasteSpecialState] = useState<{
     blockIds: string[];
     rawHtml: string;
@@ -2106,6 +2110,14 @@ export function App() {
         { label: 'Resizable Text Box', onClick: () => insertBlockAfterActive(createTextBoxBlock()) },
         { label: 'Official Stamp / Seal', onClick: () => insertBlockAfterActive(createStampBlock('VERIFIED')) },
         { label: 'Document Revision Control Table', onClick: () => insertBlockAfterActive(createRevisionBlock()) },
+        {
+          label: 'Combine Two Tables...',
+          disabled: allTables.length < 2,
+          onClick: () => {
+            setCombineTablesInitId(activeTable?.id ?? null);
+            setShowCombineTables(true);
+          },
+        },
         { label: 'Saved Table / Template Library...', onClick: () => setTemplateLibState({ open: true, mode: 'browse', table: null }) },
         { label: 'Standard 4×4 Table', onClick: () => insertBlockAfterActive(createTableBlock(4, 4)) },
         {
@@ -2631,6 +2643,10 @@ export function App() {
             })
           }
           onSaveTableTemplate={(tbl) => setTemplateLibState({ open: true, mode: 'save-table', table: tbl })}
+          onOpenCombineTables={(tblId) => {
+            setCombineTablesInitId(tblId);
+            setShowCombineTables(true);
+          }}
           onSelectCell={(sel) => {
             setActiveCell(sel);
             const tbl = doc.blocks.find((b) => b.id === sel.blockId) as TableBlock | undefined;
@@ -4254,6 +4270,32 @@ export function App() {
             setSelectedRange(null);
           }}
           onClose={() => setShowBatchGenerator(false)}
+        />
+      )}
+      {showCombineTables && (
+        <CombineTablesModal
+          tables={allTables}
+          initialTableAId={combineTablesInitId ?? activeTable?.id ?? null}
+          onCombine={({ tableAId, tableBId, mode, caption, includeSubCaptionRow, removeTableB }) => {
+            commitDoc((prev) => {
+              const tA = prev.blocks.find((b) => b.id === tableAId && b.type === 'table') as TableBlock | undefined;
+              const tB = prev.blocks.find((b) => b.id === tableBId && b.type === 'table') as TableBlock | undefined;
+              if (!tA || !tB) return prev;
+              const combined = combineTwoTables(tA, tB, {
+                mode,
+                caption,
+                includeSubCaptionRow,
+              });
+              const nextBlocks = prev.blocks
+                .filter((b) => !(removeTableB && b.id === tableBId))
+                .map((b) => (b.id === tableAId ? combined : b));
+              return { ...prev, blocks: nextBlocks };
+            });
+            setActiveBlockId(tableAId);
+            setActiveCell(null);
+            setSelectedRange(null);
+          }}
+          onClose={() => setShowCombineTables(false)}
         />
       )}
       {templateLibState.open && (

@@ -35,6 +35,7 @@ import {
   reconstructBlocksFromSpatialTokens,
 } from '../spatialTableParser';
 import {
+  combineTwoTables,
   createCell,
   createRevisionBlock,
   createTableBlock,
@@ -44,13 +45,16 @@ import {
   getEffectiveHeaderRowCount,
   insertTableColumn,
   insertTableRow,
+  isTableHeaderRow,
   mergeTableCells,
   moveTableColumn,
   moveTableRow,
+  promoteRowToFirstHeading,
   shiftTableCell,
   splitTableBlockIntoTwo,
   splitTableCell,
   swapTableCells,
+  toggleTableHeaderRow,
 } from '../tableOps';
 import { createPureBlankPageDocument, createStandardReportDocument } from '../../data/defaultReport';
 import {
@@ -964,5 +968,72 @@ describe('Merged-Header Table Split, Spelling/Grammar Engine & Engineering Symbo
     expect(res.fixes).toBeGreaterThanOrEqual(2);
     const fixed = res.doc.blocks.find((b) => b.id === 'auto_p');
     expect(fixed?.type === 'paragraph' && fixed.html).toBe('Verify the color value.');
+  });
+
+  it('supports arbitrary heading rows, promoting row to first heading, combining 2 tables, and multi-grid OCR layout', () => {
+    const tA = createTableBlock(3, 2, { headers: ['Item', 'Qty'] });
+    tA.caption = 'Part A';
+    tA.rows[1] = [createCell({ raw: 'Bolt' }), createCell({ raw: '10' })];
+    tA.rows[2] = [createCell({ raw: 'Nut' }), createCell({ raw: '20' })];
+
+    // Toggle row 2 as an additional heading row (not restricted to row 0!)
+    const toggled = toggleTableHeaderRow(tA, 2);
+    expect(isTableHeaderRow(toggled, 0)).toBe(true);
+    expect(isTableHeaderRow(toggled, 1)).toBe(false);
+    expect(isTableHeaderRow(toggled, 2)).toBe(true);
+
+    // Promote row 2 to row 0 as the heading
+    const promoted = promoteRowToFirstHeading(tA, 2);
+    expect(promoted.rows[0][0].raw).toBe('Nut');
+    expect(isTableHeaderRow(promoted, 0)).toBe(true);
+    expect(isTableHeaderRow(promoted, 2)).toBe(false);
+
+    // Combine 2 tables with different column counts & formula shifting
+    const tB = createTableBlock(3, 3, { headers: ['Item', 'Qty', 'Note'] });
+    tB.caption = 'Part B';
+    tB.rows[1] = [createCell({ raw: 'Washer' }), createCell({ raw: '30' }), createCell({ raw: 'SS' })];
+    tB.rows[2] = [createCell({ raw: 'Total B' }), createCell({ raw: '=B2*2' }), createCell({ raw: '' })];
+
+    const singleHdr = combineTwoTables(tA, tB, { mode: 'single-heading', caption: 'All Parts' });
+    expect(singleHdr.caption).toBe('All Parts');
+    expect(singleHdr.rows.length).toBe(5); // 3 from A + 2 body rows from B
+    expect(singleHdr.rows[0].length).toBe(3); // padded cleanly
+    expect(singleHdr.rows[3][0].raw).toBe('Washer');
+    expect(singleHdr.rows[4][1].raw).toBe('=B4*2'); // shifted down from row 2 to row 4
+
+    const bothHdrs = combineTwoTables(tA, tB, {
+      mode: 'keep-both-headings',
+      includeSubCaptionRow: true,
+    });
+    expect(bothHdrs.rows.length).toBe(7); // 3 from A + 1 banner + 3 from B
+    expect(bothHdrs.headerRowIndices).toEqual([0, 3, 4]);
+    expect(isTableHeaderRow(bothHdrs, 0)).toBe(true);
+    expect(isTableHeaderRow(bothHdrs, 3)).toBe(true); // Part B banner
+    expect(isTableHeaderRow(bothHdrs, 4)).toBe(true); // Part B header row
+
+    // Extended engineering symbols normalization
+    expect(normalizeEngineeringSymbols('R = 50 0hm, theta = 45 deg, a != b, t = 10 us, x -> y')).toBe(
+      'R = 50 Ω, θ = 45°, a ≠ b, t = 10 µs, x → y'
+    );
+
+    // Multi-table stacked Vision grid layout reconstruction keeps headings between tables
+    const g1 = { rowBounds: [[60, 90], [90, 120]] as [number, number][], colBounds: [[20, 140], [140, 260]] as [number, number][] };
+    const g2 = { rowBounds: [[200, 230], [230, 260]] as [number, number][], colBounds: [[20, 140], [140, 260]] as [number, number][] };
+    const tokens = [
+      { text: 'Table 1 Title', x0: 20, x1: 120, y0: 20, y1: 38, fontSize: 18 },
+      { text: 'A', x0: 30, x1: 50, y0: 66, y1: 82 },
+      { text: 'B', x0: 150, x1: 170, y0: 66, y1: 82 },
+      { text: '1', x0: 30, x1: 42, y0: 96, y1: 112 },
+      { text: '2', x0: 150, x1: 162, y0: 96, y1: 112 },
+      { text: 'Middle Heading', x0: 20, x1: 150, y0: 150, y1: 168, fontSize: 16 },
+      { text: 'C', x0: 30, x1: 50, y0: 206, y1: 222 },
+      { text: 'D', x0: 150, x1: 170, y0: 206, y1: 222 },
+      { text: '3', x0: 30, x1: 42, y0: 236, y1: 252 },
+      { text: '4', x0: 150, x1: 162, y0: 236, y1: 252 },
+    ];
+    const multiBlocks = reconstructMixedLayoutWithVisionGrid(tokens, [g1, g2]);
+    const tablesFound = multiBlocks.filter((b) => b.type === 'table');
+    expect(tablesFound.length).toBe(2);
+    expect(multiBlocks.length).toBeGreaterThanOrEqual(4); // heading + tbl1 + middle heading + tbl2
   });
 });
